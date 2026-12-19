@@ -1,6 +1,6 @@
 use crate::{
     app_state::{AppState, OverlayState},
-    overlay, profile, responses,
+    models, overlay, profile, responses,
     selection::{SelectionCapture, SelectionEditability},
     sessions::{
         self, ConversationSession, MessageRole, SessionAction, SessionSummary, SessionView,
@@ -86,7 +86,9 @@ pub async fn start_action(
         },
     };
 
-    let (session, turn_id) = ConversationSession::new(action, source_text);
+    let resolved_model = models::resolve_active_model(&state);
+    let (session, turn_id) =
+        ConversationSession::new(action, source_text, resolved_model.model);
     let session_id = session.metadata.session_id.clone();
     let view = session.view();
     {
@@ -301,13 +303,19 @@ async fn begin_turn(app: AppHandle, session_id: String, turn_id: String) -> Resu
         tauri::async_runtime::spawn_blocking(move || profile::read_for_prompt_in(&profile_dir))
             .await
             .map_err(|error| format!("Could not read the learner profile: {error}"))??;
+    let resolved_model = models::resolve_active_model(&state);
     ensure_session_cached(&state, &session_id).await?;
     let (attempt_id, request, persisted) = {
         let mut all_sessions = state.sessions.lock().await;
         let session = all_sessions
             .get_mut(&session_id)
             .ok_or_else(|| "The Gloss session is unavailable.".to_owned())?;
-        let request = session.request_body(&data_dir, learner_profile.as_deref())?;
+        let request = session.request_body(
+            &data_dir,
+            learner_profile.as_deref(),
+            &resolved_model.model,
+            &resolved_model.reasoning_effort,
+        )?;
         let attempt_id = session.begin_attempt(&turn_id, request.clone())?;
         (attempt_id, request, session.clone())
     };

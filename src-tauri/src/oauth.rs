@@ -133,9 +133,18 @@ pub async fn start_login(app: AppHandle, app_state: &AppState) -> Result<AuthSta
             Err(message) => Err(message),
         };
         let status = match result {
-            Ok(token) => AuthStatus::Connected {
-                expires_at_ms: token.expires_at_ms,
-            },
+            Ok(token) => {
+                let app_state = task_app.state::<AppState>();
+                app_state.invalidate_model_catalog();
+                let warm_app = task_app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = warm_app.state::<AppState>();
+                    crate::models::warm_catalog(&state).await;
+                });
+                AuthStatus::Connected {
+                    expires_at_ms: token.expires_at_ms,
+                }
+            }
             Err(message) => AuthStatus::Error { message },
         };
         let _ = task_app.emit("auth-status", status);
@@ -532,6 +541,7 @@ pub async fn get_auth_status(state: State<'_, AppState>) -> Result<AuthStatus, S
 #[tauri::command]
 pub async fn logout_oauth(state: State<'_, AppState>) -> Result<(), String> {
     let _guard = state.auth_lock.lock().await;
+    state.invalidate_model_catalog();
     let data_dir = state.data_dir()?;
     tauri::async_runtime::spawn_blocking(move || logout(&data_dir))
         .await

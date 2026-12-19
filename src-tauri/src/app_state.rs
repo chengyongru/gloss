@@ -1,3 +1,4 @@
+use crate::models::{CachedModelCatalog, DEFAULT_MODEL};
 use crate::selection::SelectionCapture;
 use crate::sessions::{ConversationSession, SessionAction};
 use reqwest::Client;
@@ -11,6 +12,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_model() -> String {
+    DEFAULT_MODEL.to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -22,6 +27,8 @@ pub struct AppSettings {
     pub launch_at_startup: bool,
     #[serde(default = "default_true")]
     pub copy_and_close: bool,
+    #[serde(default = "default_model")]
+    pub model: String,
 }
 
 impl Default for AppSettings {
@@ -32,6 +39,7 @@ impl Default for AppSettings {
             proxy_url: String::new(),
             launch_at_startup: false,
             copy_and_close: true,
+            model: default_model(),
         }
     }
 }
@@ -68,6 +76,7 @@ pub struct AppState {
     pub active_stream: Mutex<Option<(String, String, AbortHandle)>>,
     pub active_oauth: Mutex<Option<AbortHandle>>,
     pub http_client: Mutex<Option<(String, Client)>>,
+    pub model_catalog: Mutex<Option<CachedModelCatalog>>,
     pub auth_lock: tokio::sync::Mutex<()>,
     pub profile_lock: tokio::sync::Mutex<()>,
 }
@@ -83,6 +92,7 @@ impl Default for AppState {
             active_stream: Mutex::new(None),
             active_oauth: Mutex::new(None),
             http_client: Mutex::new(None),
+            model_catalog: Mutex::new(None),
             auth_lock: tokio::sync::Mutex::new(()),
             profile_lock: tokio::sync::Mutex::new(()),
         }
@@ -163,6 +173,12 @@ impl AppState {
 
     pub fn invalidate_http_client(&self) {
         if let Ok(mut guard) = self.http_client.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn invalidate_model_catalog(&self) {
+        if let Ok(mut guard) = self.model_catalog.lock() {
             *guard = None;
         }
     }

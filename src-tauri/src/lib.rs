@@ -1,6 +1,7 @@
 mod agent;
 mod app_state;
 mod diagnostics;
+mod models;
 mod network;
 mod oauth;
 mod overlay;
@@ -241,6 +242,14 @@ pub fn run() {
                 );
             });
 
+            // Warm the live Codex model catalog asynchronously so Settings and first-turn
+            // requests immediately know the account's live models and valid reasoning efforts.
+            let catalog_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = catalog_app.state::<AppState>();
+                models::warm_catalog(&state).await;
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -268,6 +277,7 @@ pub fn run() {
             agent::load_history,
             agent::delete_history,
             profile::get_learner_profile,
+            models::list_models,
             settings::get_settings,
             settings::update_settings,
         ])

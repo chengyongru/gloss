@@ -15,6 +15,7 @@ import {
   Clock3,
   LogIn,
   LogOut,
+  RefreshCw,
   Settings,
   Trash2,
   UserRound,
@@ -27,8 +28,10 @@ import {
   PROFILE_DIMENSIONS,
   type Action,
   type AuthStatus,
+  type CodexModelInfo,
   type LearnerProfile,
   type Mode,
+  type ModelCatalogSnapshot,
   type SessionSummary,
   type SettingsSaveState,
   type SettingsValue,
@@ -524,11 +527,201 @@ function ThemePicker({ value, onChange }: { value: Theme; onChange: (theme: Them
   );
 }
 
+function ModelPicker({
+  value,
+  catalog,
+  loading,
+  onChange,
+  onRefresh,
+}: {
+  value: string;
+  catalog: ModelCatalogSnapshot;
+  loading: boolean;
+  onChange: (modelId: string) => void;
+  onRefresh: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const options = useMemo<CodexModelInfo[]>(() => {
+    const list = catalog.models;
+    const activeId = value || catalog.activeModel;
+    if (activeId && !list.some((item) => item.id.toLowerCase() === activeId.toLowerCase())) {
+      return [
+        {
+          id: activeId,
+          label: activeId,
+          description: "Configured model",
+          reasoningEfforts: [],
+          supportsUltrafast: false,
+        },
+        ...list,
+      ];
+    }
+    return list;
+  }, [catalog.activeModel, catalog.models, value]);
+
+  const activeId = value || catalog.activeModel;
+  const selectedIndex = Math.max(
+    0,
+    options.findIndex((item) => item.id.toLowerCase() === activeId.toLowerCase()),
+  );
+  const selected = options[selectedIndex];
+  const [activeIndex, setActiveIndex] = useState(selectedIndex);
+
+  useLiquidGlass(menuRef, { rim: "diagonal", refract: true, enabled: open });
+
+  useEffect(() => {
+    if (!open) return;
+    const frame = window.requestAnimationFrame(() => optionRefs.current[activeIndex]?.focus());
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+    };
+  }, [open, activeIndex]);
+
+  function openPicker(index: number) {
+    setActiveIndex(index);
+    setOpen(true);
+  }
+  function closePicker(restoreFocus = false) {
+    setOpen(false);
+    if (restoreFocus) window.requestAnimationFrame(() => triggerRef.current?.focus());
+  }
+  function choose(index: number) {
+    const picked = options[index];
+    if (picked) onChange(picked.id);
+    closePicker(true);
+  }
+  function move(next: number) {
+    if (options.length === 0) return;
+    const index = (next + options.length) % options.length;
+    setActiveIndex(index);
+    optionRefs.current[index]?.focus();
+  }
+  function handleTriggerKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (event.key === "Escape" && open) {
+      event.preventDefault();
+      event.stopPropagation();
+      closePicker(true);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      openPicker(event.key === "ArrowUp" ? Math.max(0, options.length - 1) : selectedIndex);
+    } else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      if (open) closePicker(true);
+      else openPicker(selectedIndex);
+    }
+  }
+  function handleOptionKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      move(index + 1);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      move(index - 1);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      move(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      move(options.length - 1);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closePicker(true);
+    } else if (event.key === "Tab") {
+      closePicker(false);
+    } else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      choose(index);
+    }
+  }
+
+  return (
+    <div ref={rootRef} className={`model-picker${open ? " is-open" : ""}`}>
+      <div className="model-picker-controls">
+        <button
+          type="button"
+          className={`icon-button icon-action compact model-refresh-btn${loading ? " is-spinning" : ""}`}
+          title={
+            catalog.source === "live"
+              ? "Synced from ChatGPT account — click to refresh"
+              : "Refresh available models from ChatGPT"
+          }
+          aria-label="Refresh models"
+          disabled={loading}
+          onClick={onRefresh}
+        >
+          <RefreshCw size={12.5} aria-hidden="true" />
+        </button>
+        <button
+          ref={triggerRef}
+          type="button"
+          className="theme-trigger model-trigger quiet-control"
+          aria-labelledby="model-label"
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          aria-controls="model-options"
+          onClick={() => (open ? closePicker(false) : openPicker(selectedIndex))}
+          onKeyDown={handleTriggerKeyDown}
+        >
+          <span className="model-trigger-label">{selected?.label ?? activeId}</span>
+          <ChevronDown size={14} aria-hidden="true" />
+        </button>
+      </div>
+      {open && (
+        <div
+          ref={menuRef}
+          id="model-options"
+          className="theme-options model-options liquid-glass-panel"
+          role="listbox"
+          aria-labelledby="model-label"
+        >
+          {options.map((option, index) => {
+            const isSelected = option.id.toLowerCase() === activeId.toLowerCase();
+            return (
+              <button
+                key={option.id}
+                ref={(node) => {
+                  optionRefs.current[index] = node;
+                }}
+                type="button"
+                role="option"
+                className="theme-option model-option glass-item"
+                aria-selected={isSelected}
+                onClick={() => choose(index)}
+                onKeyDown={(event) => handleOptionKeyDown(event, index)}
+              >
+                <span className="model-option-copy">
+                  <strong>{option.label}</strong>
+                  <small>{option.description || option.id}</small>
+                </span>
+                <Check size={13} aria-hidden="true" />
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 type SettingsProps = {
   value: SettingsValue;
   auth: AuthStatus;
   error: string | null;
   saveState: SettingsSaveState;
+  modelCatalog: ModelCatalogSnapshot;
+  modelsLoading: boolean;
+  onRefreshModels: () => void;
   onChange: (value: SettingsValue) => void;
   onProfile: () => void;
   onSignIn: () => void;
@@ -540,6 +733,9 @@ export const SettingsPanel = memo(function SettingsPanel({
   auth,
   error,
   saveState,
+  modelCatalog,
+  modelsLoading,
+  onRefreshModels,
   onChange,
   onProfile,
   onSignIn,
@@ -610,6 +806,24 @@ export const SettingsPanel = memo(function SettingsPanel({
           </span>
           <ChevronRight size={15} aria-hidden="true" />
         </button>
+
+        <div className="setting-field setting-field-inline model-setting-row">
+          <span className="setting-copy-stack">
+            <strong className="setting-label" id="model-label">
+              Model
+            </strong>
+            <small>
+              {modelCatalog.source === "live" ? "Live from ChatGPT account" : "Default catalog"}
+            </small>
+          </span>
+          <ModelPicker
+            value={value.model}
+            catalog={modelCatalog}
+            loading={modelsLoading}
+            onChange={(model) => onChange({ ...value, model })}
+            onRefresh={onRefreshModels}
+          />
+        </div>
 
         <label className="setting-field" htmlFor="shortcut">
           <strong className="setting-label">Shortcut</strong>
