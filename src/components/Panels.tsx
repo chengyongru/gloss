@@ -323,7 +323,7 @@ export const ProfilePanel = memo(function ProfilePanel({
             className={`profile-level${levelAvailable ? "" : " is-pending"}`}
             aria-hidden="true"
           >
-            {levelAvailable ? value.overall.level : "—"}
+            {levelAvailable ? value.overall.level : "--"}
           </span>
           <div className="profile-overall-copy">
             <span id="profile-overall-heading">Estimated Level</span>
@@ -653,7 +653,7 @@ function ModelPicker({
           className={`icon-button icon-action compact model-refresh-btn${loading ? " is-spinning" : ""}`}
           title={
             catalog.source === "live"
-              ? "Synced from ChatGPT account — click to refresh"
+              ? "Synced from ChatGPT account. Click to refresh."
               : "Refresh available models from ChatGPT"
           }
           aria-label="Refresh models"

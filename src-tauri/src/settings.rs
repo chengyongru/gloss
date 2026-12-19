@@ -36,7 +36,7 @@ pub fn format_shortcut_display(value: &str) -> String {
 pub fn update_tray_tooltip(app: &AppHandle, shortcut: &str) {
     if let Some(tray) = app.tray_by_id("main-tray") {
         let _ = tray.set_tooltip(Some(&format!(
-            "Gloss — {}",
+            "Gloss ({})",
             format_shortcut_display(shortcut)
         )));
     }

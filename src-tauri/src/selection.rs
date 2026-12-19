@@ -473,9 +473,9 @@ mod platform {
             Some(capture) => Ok(capture),
             None => probe.capture.ok_or_else(|| {
                 if is_process_elevated(target_pid) {
-                    "Elevated app blocks capture — type or paste text here.".to_owned()
+                    "Capture blocked. Type or paste here.".to_owned()
                 } else {
-                    "No selection found — type or paste text here.".to_owned()
+                    "No selection. Type or paste here.".to_owned()
                 }
             }),
         }

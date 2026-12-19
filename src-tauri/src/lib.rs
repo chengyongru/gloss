@@ -184,7 +184,7 @@ pub fn run() {
             let active_shortcut =
                 settings::load_and_activate(app.handle(), &app.state::<AppState>());
             let tooltip = format!(
-                "Gloss — {}",
+                "Gloss ({})",
                 settings::format_shortcut_display(&active_shortcut)
             );
             let mut tray = tauri::tray::TrayIconBuilder::with_id("main-tray")

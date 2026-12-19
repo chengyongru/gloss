@@ -258,7 +258,7 @@ pub fn handle_global_shortcut(app: &AppHandle) {
             }
             Err(_) => {
                 LAST_TARGET_HWND.store(0, Ordering::Release);
-                let message = "Capture timed out — type or paste text here.".to_owned();
+                let message = "Capture timed out. Type or paste here.".to_owned();
                 diagnostics::record("selection capture timed out");
                 OverlayState::CaptureError { message }
             }
