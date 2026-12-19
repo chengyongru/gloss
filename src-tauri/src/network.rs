@@ -6,7 +6,7 @@ use url::Url;
 pub fn build_client(
     state: &AppState,
     connect_timeout: Duration,
-    timeout: Duration,
+    _timeout: Duration,
 ) -> Result<Client, String> {
     let proxy_url = state
         .settings
@@ -14,17 +14,31 @@ pub fn build_client(
         .map_err(|_| "The settings state is unavailable.".to_owned())?
         .proxy_url
         .clone();
+
+    if let Ok(guard) = state.http_client.lock()
+        && let Some((cached_proxy, client)) = guard.as_ref()
+        && cached_proxy == &proxy_url
+    {
+        return Ok(client.clone());
+    }
+
     let mut builder = Client::builder()
         .connect_timeout(connect_timeout)
-        .timeout(timeout);
+        .pool_idle_timeout(Duration::from_secs(90));
     if !proxy_url.is_empty() {
         let proxy = Proxy::all(&proxy_url)
             .map_err(|_| "The saved proxy URL is invalid. Check Network settings.".to_owned())?;
         builder = builder.proxy(proxy);
     }
-    builder.build().map_err(|_| {
+    let client = builder.build().map_err(|_| {
         "Gloss couldn't create a network connection. Check the proxy setting.".to_owned()
-    })
+    })?;
+
+    if let Ok(mut guard) = state.http_client.lock() {
+        *guard = Some((proxy_url, client.clone()));
+    }
+
+    Ok(client)
 }
 
 pub fn normalize_proxy_url(value: &str) -> Result<String, String> {

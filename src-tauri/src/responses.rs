@@ -4,11 +4,13 @@ use rand::Rng;
 use reqwest::{StatusCode, header};
 use serde::Serialize;
 use serde_json::Value;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const MAX_AUTOMATIC_RETRIES: u8 = 2;
+const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(33);
+const USER_AGENT: &str = concat!("Gloss/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug)]
 pub struct StreamResult {
@@ -49,6 +51,64 @@ struct ParsedStream {
     terminal_error: Option<String>,
 }
 
+struct DeltaBatcher {
+    buffer: String,
+    last_emit: Option<Instant>,
+}
+
+impl DeltaBatcher {
+    fn new() -> Self {
+        Self {
+            buffer: String::new(),
+            last_emit: None,
+        }
+    }
+
+    fn push(
+        &mut self,
+        app: &AppHandle,
+        session_id: &str,
+        attempt_id: &str,
+        delta: &str,
+        emit_deltas: bool,
+    ) {
+        if !emit_deltas || delta.is_empty() {
+            return;
+        }
+        self.buffer.push_str(delta);
+        let should_flush = match self.last_emit {
+            None => true, // Immediate TTFT on very first token
+            Some(prev) => prev.elapsed() >= DELTA_FLUSH_INTERVAL,
+        };
+        if should_flush {
+            self.flush(app, session_id, attempt_id, emit_deltas);
+        }
+    }
+
+    fn flush(
+        &mut self,
+        app: &AppHandle,
+        session_id: &str,
+        attempt_id: &str,
+        emit_deltas: bool,
+    ) {
+        if !emit_deltas || self.buffer.is_empty() {
+            self.buffer.clear();
+            return;
+        }
+        let _ = app.emit(
+            "agent-event",
+            AgentEvent::Delta {
+                session_id,
+                attempt_id,
+                delta: &self.buffer,
+            },
+        );
+        self.buffer.clear();
+        self.last_emit = Some(Instant::now());
+    }
+}
+
 pub async fn stream_response(
     app: &AppHandle,
     state: &AppState,
@@ -72,11 +132,12 @@ pub async fn stream_response(
         force_refresh_next = false;
         let response = client
             .post(RESPONSES_URL)
+            .timeout(Duration::from_secs(180))
             .bearer_auth(&token.access_token)
             .header("chatgpt-account-id", &token.account_id)
             .header("OpenAI-Beta", "responses=experimental")
             .header("originator", "gloss")
-            .header(header::USER_AGENT, "Gloss/0.1.0")
+            .header(header::USER_AGENT, USER_AGENT)
             .header(header::ACCEPT, "text/event-stream")
             .json(request_body)
             .send()
@@ -131,6 +192,7 @@ pub async fn stream_response(
         }
 
         let mut parsed = ParsedStream::default();
+        let mut batcher = DeltaBatcher::new();
         let mut pending = Vec::new();
         let mut stream = response.bytes_stream();
         let mut stream_error = None;
@@ -145,6 +207,7 @@ pub async fn stream_response(
                             attempt_id,
                             &event,
                             &mut parsed,
+                            &mut batcher,
                             emit_deltas,
                         ) {
                             stream_error = Some(message);
@@ -174,6 +237,7 @@ pub async fn stream_response(
                     attempt_id,
                     &event,
                     &mut parsed,
+                    &mut batcher,
                     emit_deltas,
                 ) {
                     stream_error = Some(message);
@@ -181,8 +245,18 @@ pub async fn stream_response(
                 }
             }
         }
+        batcher.flush(app, session_id, attempt_id, emit_deltas);
 
-        if let Some(message) = parsed.terminal_error.or(stream_error) {
+        if let Some(message) = parsed.terminal_error {
+            // Deterministic server terminal errors (response.failed / incomplete / error) are not auto-retried.
+            return Err(StreamFailure {
+                message,
+                partial: parsed.text,
+                incomplete: true,
+                transport_attempts,
+            });
+        }
+        if let Some(message) = stream_error {
             if parsed.text.is_empty() && automatic_retries < MAX_AUTOMATIC_RETRIES {
                 automatic_retries += 1;
                 retry_delay(automatic_retries, None).await;
@@ -225,6 +299,7 @@ fn handle_sse_event(
     attempt_id: &str,
     event: &[u8],
     parsed: &mut ParsedStream,
+    batcher: &mut DeltaBatcher,
     emit_deltas: bool,
 ) -> Result<(), String> {
     let event = std::str::from_utf8(event)
@@ -249,16 +324,7 @@ fn handle_sse_event(
         "response.output_text.delta" | "response.refusal.delta" => {
             if let Some(delta) = value.get("delta").and_then(Value::as_str) {
                 parsed.text.push_str(delta);
-                if emit_deltas {
-                    let _ = app.emit(
-                        "agent-event",
-                        AgentEvent::Delta {
-                            session_id,
-                            attempt_id,
-                            delta,
-                        },
-                    );
-                }
+                batcher.push(app, session_id, attempt_id, delta, emit_deltas);
             }
         }
         "response.output_item.done" => {
@@ -274,6 +340,9 @@ fn handle_sse_event(
                     .map(ToOwned::to_owned);
                 if let Some(output) = response.get("output").and_then(Value::as_array) {
                     parsed.output_items = output.clone();
+                    if parsed.text.is_empty() {
+                        parsed.text = extract_output_text(output);
+                    }
                 }
                 parsed.usage = response.get("usage").cloned();
             }
@@ -313,19 +382,39 @@ fn handle_sse_event(
     Ok(())
 }
 
+fn extract_output_text(output_items: &[Value]) -> String {
+    let mut result = String::new();
+    for item in output_items {
+        if let Some(content) = item.get("content").and_then(Value::as_array) {
+            for part in content {
+                if matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("output_text" | "refusal")
+                ) && let Some(text) = part.get("text").and_then(Value::as_str)
+                {
+                    result.push_str(text);
+                }
+            }
+        }
+    }
+    result
+}
+
 fn drain_sse_events(buffer: &mut Vec<u8>) -> Vec<Vec<u8>> {
     let mut events = Vec::new();
     loop {
-        let boundary = buffer
+        let lf = buffer
             .windows(2)
             .position(|window| window == b"\n\n")
-            .map(|index| (index, 2))
-            .or_else(|| {
-                buffer
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                    .map(|index| (index, 4))
-            });
+            .map(|index| (index, 2));
+        let crlf = buffer
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|index| (index, 4));
+        let boundary = match (lf, crlf) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        };
         let Some((index, separator_len)) = boundary else {
             break;
         };
@@ -397,10 +486,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drains_lf_and_crlf_events() {
-        let mut input = b"data: {\"type\":\"a\"}\n\ndata: {\"type\":\"b\"}\r\n\r\ntail".to_vec();
+    fn drains_lf_and_crlf_events_in_order() {
+        let mut input =
+            b"data: {\"type\":\"a\"}\r\n\r\ndata: {\"type\":\"b\"}\n\ntail".to_vec();
         let events = drain_sse_events(&mut input);
         assert_eq!(events.len(), 2);
+        assert_eq!(events[0], b"data: {\"type\":\"a\"}");
+        assert_eq!(events[1], b"data: {\"type\":\"b\"}");
         assert_eq!(input, b"tail");
     }
 

@@ -1,9 +1,15 @@
 use crate::selection::SelectionCapture;
-use crate::sessions::ConversationSession;
+use crate::sessions::{ConversationSession, SessionAction};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf, sync::Mutex};
+use tokio::task::AbortHandle;
 
 pub const DEFAULT_SHORTCUT: &str = "ctrl+alt+shift+t";
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,6 +20,8 @@ pub struct AppSettings {
     pub proxy_url: String,
     #[serde(default)]
     pub launch_at_startup: bool,
+    #[serde(default = "default_true")]
+    pub copy_and_close: bool,
 }
 
 impl Default for AppSettings {
@@ -23,11 +31,12 @@ impl Default for AppSettings {
             theme: ThemePreference::System,
             proxy_url: String::new(),
             launch_at_startup: false,
+            copy_and_close: true,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreference {
     System,
@@ -42,6 +51,8 @@ pub enum OverlayState {
     Idle,
     Ready {
         selection: SelectionCapture,
+        #[serde(rename = "inferredAction")]
+        inferred_action: SessionAction,
     },
     CaptureError {
         message: String,
@@ -54,6 +65,9 @@ pub struct AppState {
     pub data_dir: Mutex<Option<PathBuf>>,
     pub sessions: tokio::sync::Mutex<HashMap<String, ConversationSession>>,
     pub active_session_id: Mutex<Option<String>>,
+    pub active_stream: Mutex<Option<(String, String, AbortHandle)>>,
+    pub active_oauth: Mutex<Option<AbortHandle>>,
+    pub http_client: Mutex<Option<(String, Client)>>,
     pub auth_lock: tokio::sync::Mutex<()>,
     pub profile_lock: tokio::sync::Mutex<()>,
 }
@@ -66,6 +80,9 @@ impl Default for AppState {
             data_dir: Mutex::new(None),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             active_session_id: Mutex::new(None),
+            active_stream: Mutex::new(None),
+            active_oauth: Mutex::new(None),
+            http_client: Mutex::new(None),
             auth_lock: tokio::sync::Mutex::new(()),
             profile_lock: tokio::sync::Mutex::new(()),
         }
@@ -102,5 +119,51 @@ impl AppState {
             .map_err(|_| "The data directory state is unavailable.".to_owned())?
             .clone()
             .ok_or_else(|| "The Gloss data directory is not ready.".to_owned())
+    }
+
+    pub fn cancel_active_stream(&self) {
+        if let Ok(mut guard) = self.active_stream.lock()
+            && let Some((_, _, handle)) = guard.take()
+        {
+            handle.abort();
+        }
+    }
+
+    pub fn cancel_stream_if_session(&self, session_id: &str) {
+        if let Ok(mut guard) = self.active_stream.lock()
+            && guard.as_ref().is_some_and(|(id, _, _)| id == session_id)
+            && let Some((_, _, handle)) = guard.take()
+        {
+            handle.abort();
+        }
+    }
+
+    pub fn replace_active_stream(
+        &self,
+        session_id: String,
+        attempt_id: String,
+        handle: AbortHandle,
+    ) {
+        if let Ok(mut guard) = self.active_stream.lock()
+            && let Some((_, _, previous)) = guard.replace((session_id, attempt_id, handle))
+        {
+            previous.abort();
+        }
+    }
+
+    pub fn clear_active_stream_if(&self, session_id: &str, attempt_id: &str) {
+        if let Ok(mut guard) = self.active_stream.lock()
+            && guard
+                .as_ref()
+                .is_some_and(|(sid, aid, _)| sid == session_id && aid == attempt_id)
+        {
+            guard.take();
+        }
+    }
+
+    pub fn invalidate_http_client(&self) {
+        if let Ok(mut guard) = self.http_client.lock() {
+            *guard = None;
+        }
     }
 }
