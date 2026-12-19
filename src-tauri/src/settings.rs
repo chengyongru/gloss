@@ -1,6 +1,8 @@
 use crate::{
     app_state::{AppSettings, AppState, DEFAULT_SHORTCUT},
-    diagnostics, network, overlay, sessions,
+    diagnostics,
+    models::DEFAULT_MODEL,
+    network, overlay, sessions,
 };
 use std::fs;
 use tauri::{AppHandle, State};
@@ -98,6 +100,10 @@ pub async fn update_settings(
     if settings.shortcut.trim().is_empty() {
         return Err("Choose at least one modifier and a key.".to_owned());
     }
+    settings.model = settings.model.trim().to_owned();
+    if settings.model.is_empty() {
+        settings.model = DEFAULT_MODEL.to_owned();
+    }
     settings.proxy_url = network::normalize_proxy_url(&settings.proxy_url)?;
     let mut old = state
         .settings
@@ -158,6 +164,7 @@ pub async fn update_settings(
 
     if settings.proxy_url != old.proxy_url {
         state.invalidate_http_client();
+        state.invalidate_model_catalog();
     }
     *state
         .settings

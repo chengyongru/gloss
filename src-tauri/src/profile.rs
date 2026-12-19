@@ -1,7 +1,8 @@
 use crate::{
     app_state::AppState,
+    models::{self, ResolvedModelSpec},
     prompts, responses,
-    sessions::{self, MODEL, MessageIntent, MessageRole, SessionView},
+    sessions::{self, MessageIntent, MessageRole, SessionView},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -151,11 +152,12 @@ pub async fn update_now(app: AppHandle, session: SessionView) -> Result<(), Stri
     if profile.processed_turn_ids.contains(&latest_turn_id) {
         return Ok(());
     }
+    let resolved_model = models::resolve_active_model(&state);
     let req_dir = data_dir.clone();
     let req_profile = profile.clone();
     let req_session = session.clone();
     let request = tauri::async_runtime::spawn_blocking(move || {
-        profile_request(&req_dir, &req_profile, &req_session)
+        profile_request(&req_dir, &req_profile, &req_session, &resolved_model)
     })
     .await
     .map_err(|error| format!("Could not prepare learner profile update: {error}"))??;
@@ -238,6 +240,7 @@ fn profile_request(
     data_dir: &Path,
     profile: &LearnerProfile,
     session: &SessionView,
+    resolved_model: &ResolvedModelSpec,
 ) -> Result<Value, String> {
     // Keep the initial assistant explanation for grounding; only skip index 0 (the raw selected text
     // already provided in readingContext.selectedText).
@@ -270,7 +273,7 @@ fn profile_request(
         "evidenceConversation": evidence_conversation,
     });
     Ok(json!({
-        "model": MODEL,
+        "model": resolved_model.model,
         "store": false,
         "stream": true,
         "instructions": prompts::learner_profile(data_dir)?,
@@ -279,7 +282,7 @@ fn profile_request(
             "role": "user",
             "content": [{"type": "input_text", "text": context.to_string()}],
         }],
-        "reasoning": {"effort": "none"},
+        "reasoning": {"effort": resolved_model.reasoning_effort},
         "text": {
             "verbosity": "low",
             "format": {

@@ -1,4 +1,8 @@
-use crate::{prompts, selection::SelectionEditability};
+use crate::{
+    models::build_reasoning_payload,
+    prompts,
+    selection::SelectionEditability,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,7 +19,6 @@ use windows::{
     core::PCWSTR,
 };
 
-pub const MODEL: &str = "gpt-5.6-luna";
 pub const PROMPT_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -225,7 +228,7 @@ enum PersistedRecordRef<'a> {
 }
 
 impl ConversationSession {
-    pub fn new(action: SessionAction, selected_text: String) -> (Self, String) {
+    pub fn new(action: SessionAction, selected_text: String, model: String) -> (Self, String) {
         let now = Utc::now();
         let session_id = Uuid::new_v4().to_string();
         let turn_id = Uuid::new_v4().to_string();
@@ -246,7 +249,7 @@ impl ConversationSession {
                     selected_text,
                     created_at: now,
                     updated_at: now,
-                    model: MODEL.to_owned(),
+                    model,
                     prompt_version: PROMPT_VERSION,
                 },
                 messages: vec![first_message],
@@ -329,9 +332,11 @@ impl ConversationSession {
     }
 
     pub fn request_body(
-        &self,
+        &mut self,
         data_dir: &Path,
         learner_profile: Option<&str>,
+        model: &str,
+        reasoning_effort: &str,
     ) -> Result<Value, String> {
         let mut input = Vec::new();
         for (index, message) in self.messages.iter().enumerate() {
@@ -387,20 +392,16 @@ impl ConversationSession {
                 object.remove("id");
             }
         }
-        let reasoning = if self
+        let has_assistant = self
             .messages
             .iter()
-            .any(|message| message.role == MessageRole::Assistant)
-            && MODEL.to_ascii_lowercase().contains("gpt-5.6")
-        {
-            json!({"effort": "none", "context": "all_turns"})
-        } else {
-            json!({"effort": "none"})
-        };
+            .any(|message| message.role == MessageRole::Assistant);
+        let reasoning = build_reasoning_payload(model, reasoning_effort, has_assistant);
+        self.metadata.model = model.to_owned();
         let session_prefix: String = self.metadata.session_id.chars().take(8).collect();
         let cache_key = format!("gloss:{}:{session_prefix}", self.metadata.prompt_version);
         Ok(json!({
-            "model": MODEL,
+            "model": model,
             "store": false,
             "stream": true,
             "instructions": prompts::system(data_dir, learner_profile)?,
@@ -684,18 +685,23 @@ fn compact_preview(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::DEFAULT_MODEL;
 
     #[test]
     fn request_contains_only_conversation_messages_as_input() {
-        let (session, _) = ConversationSession::new(
+        let (mut session, _) = ConversationSession::new(
             SessionAction::Understand,
             "I've been awarded the title.".to_owned(),
+            DEFAULT_MODEL.to_owned(),
         );
         let data_dir = std::env::temp_dir().join(format!("gloss-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&data_dir).unwrap();
-        let body = session.request_body(&data_dir, None).unwrap();
+        let body = session
+            .request_body(&data_dir, None, DEFAULT_MODEL, "low")
+            .unwrap();
         fs::remove_dir_all(&data_dir).unwrap();
-        assert_eq!(body["model"], MODEL);
+        assert_eq!(body["model"], DEFAULT_MODEL);
+        assert_eq!(body["reasoning"]["effort"], "low");
         let initial = body["input"][0]["content"][0]["text"].as_str().unwrap();
         assert!(initial.contains("<runtime_context>"));
         assert!(initial.contains("I've been awarded the title."));
@@ -710,17 +716,20 @@ mod tests {
 
     #[test]
     fn write_request_handles_chinese_mixed_and_english_drafts() {
-        let (session, _) = ConversationSession::new(
+        let (mut session, _) = ConversationSession::new(
             SessionAction::Write,
             "这个方案 make sense 但是 timeline 有点 tight".to_owned(),
+            DEFAULT_MODEL.to_owned(),
         );
         let data_dir = std::env::temp_dir().join(format!("gloss-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&data_dir).unwrap();
-        let body = session.request_body(&data_dir, None).unwrap();
+        let body = session
+            .request_body(&data_dir, None, DEFAULT_MODEL, "none")
+            .unwrap();
         fs::remove_dir_all(&data_dir).unwrap();
 
         let initial = body["input"][0]["content"][0]["text"].as_str().unwrap();
-        assert!(initial.contains("Natural English"));
+        assert!(initial.contains("Do NOT add any heading"));
         assert!(initial.contains("timeline"));
     }
 
@@ -792,7 +801,11 @@ mod tests {
     #[test]
     fn follow_up_and_breakdown_are_supported() {
         let (mut session, _) =
-            ConversationSession::new(SessionAction::Understand, "Hello world".to_owned());
+            ConversationSession::new(
+                SessionAction::Understand,
+                "Hello world".to_owned(),
+                DEFAULT_MODEL.to_owned(),
+            );
         assert!(session.add_breakdown().is_ok());
         assert!(session.add_follow_up("给个例句".to_owned()).is_ok());
     }
@@ -809,7 +822,11 @@ mod tests {
     #[test]
     fn completed_output_items_are_replayed_without_response_ids() {
         let (mut session, turn_id) =
-            ConversationSession::new(SessionAction::Understand, "Selected text".to_owned());
+            ConversationSession::new(
+                SessionAction::Understand,
+                "Selected text".to_owned(),
+                DEFAULT_MODEL.to_owned(),
+            );
         let attempt_id = session
             .begin_attempt(&turn_id, json!({"request": true}))
             .unwrap();
@@ -831,7 +848,9 @@ mod tests {
         session.add_follow_up("Why?".to_owned()).unwrap();
         let data_dir = std::env::temp_dir().join(format!("gloss-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&data_dir).unwrap();
-        let body = session.request_body(&data_dir, None).unwrap();
+        let body = session
+            .request_body(&data_dir, None, "gpt-5.6-luna", "none")
+            .unwrap();
         fs::remove_dir_all(&data_dir).unwrap();
         assert!(body["input"][1].get("id").is_none());
         assert_eq!(body["input"][1]["type"], "message");
@@ -844,14 +863,19 @@ mod tests {
 
     #[test]
     fn explain_selection_is_a_user_turn_with_runtime_context() {
-        let (mut session, _) =
-            ConversationSession::new(SessionAction::Understand, "Selected text".to_owned());
+        let (mut session, _) = ConversationSession::new(
+            SessionAction::Understand,
+            "Selected text".to_owned(),
+            DEFAULT_MODEL.to_owned(),
+        );
         session
             .add_explain_selection("been awarded".to_owned())
             .unwrap();
         let data_dir = std::env::temp_dir().join(format!("gloss-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&data_dir).unwrap();
-        let body = session.request_body(&data_dir, None).unwrap();
+        let body = session
+            .request_body(&data_dir, None, DEFAULT_MODEL, "none")
+            .unwrap();
         fs::remove_dir_all(&data_dir).unwrap();
 
         assert_eq!(session.messages[1].role, MessageRole::User);
@@ -866,12 +890,17 @@ mod tests {
 
     #[test]
     fn got_it_is_a_user_learning_signal_with_runtime_context() {
-        let (mut session, _) =
-            ConversationSession::new(SessionAction::Understand, "Selected text".to_owned());
+        let (mut session, _) = ConversationSession::new(
+            SessionAction::Understand,
+            "Selected text".to_owned(),
+            DEFAULT_MODEL.to_owned(),
+        );
         session.add_got_it("been awarded".to_owned()).unwrap();
         let data_dir = std::env::temp_dir().join(format!("gloss-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&data_dir).unwrap();
-        let body = session.request_body(&data_dir, None).unwrap();
+        let body = session
+            .request_body(&data_dir, None, DEFAULT_MODEL, "none")
+            .unwrap();
         fs::remove_dir_all(&data_dir).unwrap();
 
         assert_eq!(session.messages[1].role, MessageRole::User);

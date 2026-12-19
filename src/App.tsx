@@ -18,12 +18,14 @@ import {
   DEFAULT_SETTINGS,
   DEMO_PROFILE,
   DEMO_SESSION,
+  FALLBACK_MODEL_CATALOG,
   isTauri,
   type Action,
   type AgentEvent,
   type AuthStatus,
   type LearnerProfile,
   type Mode,
+  type ModelCatalogSnapshot,
   type OverlayState,
   type Selection,
   type Session,
@@ -51,6 +53,8 @@ function App() {
   const [settings, setSettings] = useState<SettingsValue>(DEFAULT_SETTINGS);
   const [draftSettings, setDraftSettings] = useState<SettingsValue>(DEFAULT_SETTINGS);
   const [settingsSaveState, setSettingsSaveState] = useState<SettingsSaveState>({ status: "idle" });
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalogSnapshot>(FALLBACK_MODEL_CATALOG);
+  const [modelsLoading, setModelsLoading] = useState(false);
   const [profile, setProfile] = useState<LearnerProfile | null>(isTauri ? null : DEMO_PROFILE);
   const [profileLoading, setProfileLoading] = useState(false);
   const [profileError, setProfileError] = useState<string | null>(null);
@@ -125,6 +129,19 @@ function App() {
       setToast("");
       toastTimerRef.current = null;
     }, 1500);
+  }, []);
+
+  const loadModelCatalog = useCallback((refresh = false) => {
+    if (!isTauri) return;
+    setModelsLoading(true);
+    invoke<ModelCatalogSnapshot>("list_models", { refresh })
+      .then((snapshot) => {
+        setModelCatalog(snapshot);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        setModelsLoading(false);
+      });
   }, []);
 
   const pushMode = useCallback((next: Mode) => {
@@ -324,6 +341,7 @@ function App() {
         if (payload.status === "connected") {
           setError(null);
           setNotice("Connected to ChatGPT");
+          loadModelCatalog(true);
           const pending = pendingActionRef.current;
           pendingActionRef.current = null;
           if (pending) {
@@ -348,6 +366,7 @@ function App() {
           .catch(() => undefined);
         setSettingsSaveState({ status: "idle" });
         setError(null);
+        loadModelCatalog(false);
         pushMode("settings");
       }),
     ]).then((values) =>
@@ -379,7 +398,7 @@ function App() {
       clearPendingDelta();
       unlisteners.forEach((unlisten) => unlisten());
     };
-  }, [cacheSession, clearPendingDelta, enqueueStreamDelta, pushMode, resetTabCache]);
+  }, [cacheSession, clearPendingDelta, enqueueStreamDelta, loadModelCatalog, pushMode, resetTabCache]);
 
   // Apply theme to document root (both data-theme and .dark class matching nanobot's tokens)
   useEffect(() => {
@@ -708,23 +727,25 @@ function App() {
     setDraftSettings(settingsRef.current);
     setSettingsSaveState({ status: "idle" });
     setError(null);
+    loadModelCatalog(false);
     pushMode("settings");
     if (isTauri) {
       invoke("expand_overlay").catch(() => undefined);
     }
-  }, [pushMode]);
+  }, [loadModelCatalog, pushMode]);
 
   const showSettingsFromToolbar = useCallback(async () => {
     setDraftSettings(settingsRef.current);
     setSettingsSaveState({ status: "idle" });
     setError(null);
+    loadModelCatalog(false);
     pushMode("settings");
     if (isTauri) {
       await invoke("show_settings", { emitEvent: false }).catch((cause) =>
         setError(errorMessage(cause)),
       );
     }
-  }, [pushMode]);
+  }, [loadModelCatalog, pushMode]);
 
   const showProfile = useCallback(async () => {
     pushMode("profile");
@@ -786,6 +807,9 @@ function App() {
               auth={auth}
               error={error}
               saveState={settingsSaveState}
+              modelCatalog={modelCatalog}
+              modelsLoading={modelsLoading}
+              onRefreshModels={() => loadModelCatalog(true)}
               onChange={setDraftSettings}
               onProfile={showProfile}
               onSignIn={signIn}

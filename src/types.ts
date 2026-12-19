@@ -47,6 +47,22 @@ export type SettingsValue = {
   proxyUrl: string;
   launchAtStartup: boolean;
   copyAndClose: boolean;
+  model: string;
+};
+
+export type CodexModelInfo = {
+  id: string;
+  label: string;
+  description: string;
+  reasoningEfforts: string[];
+  defaultEffort?: string | null;
+  supportsUltrafast: boolean;
+};
+
+export type ModelCatalogSnapshot = {
+  models: CodexModelInfo[];
+  source: "live" | "fallback";
+  activeModel: string;
 };
 
 export type SettingsSaveState =
@@ -99,12 +115,46 @@ export type AgentEvent =
 
 export const isTauri = "__TAURI_INTERNALS__" in window;
 
+export const DEFAULT_MODEL = "gpt-6.2-sol";
+
 export const DEFAULT_SETTINGS: SettingsValue = {
   shortcut: "ctrl+alt+shift+t",
   theme: "system",
   proxyUrl: "",
   launchAtStartup: false,
   copyAndClose: true,
+  model: DEFAULT_MODEL,
+};
+
+export const FALLBACK_MODEL_CATALOG: ModelCatalogSnapshot = {
+  source: "fallback",
+  activeModel: DEFAULT_MODEL,
+  models: [
+    {
+      id: "gpt-6.2-sol",
+      label: "GPT-6.2 Sol",
+      description: "Balanced everyday model for writing & nuance.",
+      reasoningEfforts: ["none", "low", "medium", "high"],
+      defaultEffort: "medium",
+      supportsUltrafast: true,
+    },
+    {
+      id: "gpt-6-luna",
+      label: "GPT-6 Luna",
+      description: "Fast, lightweight model for instant lookups.",
+      reasoningEfforts: ["none", "low", "medium", "high"],
+      defaultEffort: "low",
+      supportsUltrafast: false,
+    },
+    {
+      id: "gpt-6.3-astra",
+      label: "GPT-6.3 Astra",
+      description: "Highest-intelligence frontier model.",
+      reasoningEfforts: ["low", "medium", "high", "xhigh"],
+      defaultEffort: "medium",
+      supportsUltrafast: false,
+    },
+  ],
 };
 
 export const ACTION_OPTIONS: ReadonlyArray<{

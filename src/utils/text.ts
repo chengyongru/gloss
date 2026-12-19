@@ -50,7 +50,8 @@ export function settingsEqual(left: SettingsValue, right: SettingsValue) {
     left.theme === right.theme &&
     left.proxyUrl === right.proxyUrl &&
     left.launchAtStartup === right.launchAtStartup &&
-    left.copyAndClose === right.copyAndClose
+    left.copyAndClose === right.copyAndClose &&
+    left.model === right.model
   );
 }
 
