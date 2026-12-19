@@ -22,7 +22,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri::{PhysicalPosition, PhysicalSize};
 #[cfg(windows)]
 use windows::Win32::{
-    Foundation::{HWND, POINT},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
     Graphics::Dwm::{
         DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_TRANSIENTWINDOW,
         DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -31,12 +31,14 @@ use windows::Win32::{
     System::Threading::{AttachThreadInput, GetCurrentThreadId},
     UI::{
         Controls::MARGINS,
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
             GetWindowThreadProcessId, HWND_TOPMOST, IsHungAppWindow, SWP_FRAMECHANGED,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-            SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+            SetWindowLongPtrW, SetWindowPos, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
+            WM_NCPAINT, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+            WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
         },
     },
 };
@@ -69,6 +71,10 @@ static APP_EXITING: AtomicBool = AtomicBool::new(false);
 static CARD_IS_OPEN: AtomicBool = AtomicBool::new(false);
 static LAST_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static DARK_MODE: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static SUBCLASS_INSTALLED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+const GLOSS_SUBCLASS_ID: usize = 0x474C_5353;
 
 pub fn init_main_thread() {
     let _ = MAIN_THREAD_ID.set(std::thread::current().id());
@@ -684,6 +690,47 @@ fn apply_dark_mode_attribute(window: &tauri::WebviewWindow, dark: bool) {
 #[cfg(not(windows))]
 fn apply_dark_mode_attribute(_window: &tauri::WebviewWindow, _dark: bool) {}
 
+/// Win32 subclass installed on the Gloss HWND to suppress Windows/DWM non-client chrome painting
+/// on focus transitions (specifically `WM_NCACTIVATE(FALSE, 0)`, where `DefWindowProcW` otherwise
+/// paints a white inactive titlebar strip with `"Gloss"` over the top of a frameless glass window).
+#[cfg(windows)]
+unsafe extern "system" fn gloss_window_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    match msg {
+        // Passing LPARAM(-1) tells DefWindowProcW not to repaint any non-client caption strip
+        // while still letting tao observe WM_NCACTIVATE and emit WindowEvent::Focused(bool).
+        WM_NCACTIVATE => unsafe { DefSubclassProc(hwnd, msg, wparam, LPARAM(-1)) },
+        WM_NCPAINT => LRESULT(0),
+        WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
+        WM_NCDESTROY => {
+            SUBCLASS_INSTALLED.store(false, Ordering::Release);
+            let _ = unsafe {
+                RemoveWindowSubclass(hwnd, Some(gloss_window_subclass_proc), uid_subclass)
+            };
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+        _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(windows)]
+fn ensure_window_subclass(hwnd: HWND) {
+    if !SUBCLASS_INSTALLED.swap(true, Ordering::AcqRel) {
+        let installed = unsafe {
+            SetWindowSubclass(hwnd, Some(gloss_window_subclass_proc), GLOSS_SUBCLASS_ID, 0)
+        };
+        if !installed.as_bool() {
+            SUBCLASS_INSTALLED.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// Enforces bare zero-chrome Win32 styles (`WS_CLIPSIBLINGS` without `WS_CAPTION`, `WS_SYSMENU`,
 /// `WS_MINIMIZEBOX`, `WS_MAXIMIZEBOX`, `WS_THICKFRAME`, or `WS_POPUP`) + `WS_EX_TOOLWINDOW` +
 /// Windows 11 DWM Transient Acrylic + native rounded corners.
@@ -697,6 +744,7 @@ pub fn configure_window(window: &tauri::WebviewWindow) -> Result<(), String> {
         .hwnd()
         .map_err(|error| format!("Could not access the Gloss window: {error}"))?;
     let hwnd = HWND(native.0);
+    ensure_window_subclass(hwnd);
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let chrome_bits = WS_CAPTION.0
