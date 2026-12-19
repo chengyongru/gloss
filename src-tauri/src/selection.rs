@@ -994,7 +994,9 @@ mod platform {
 
         let values = unsafe { slice::from_raw_parts(data.cast::<f64>(), len) };
         Ok(values
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter_map(|chunk| {
                 let rect = SelectionRect {
                     left: chunk[0],
