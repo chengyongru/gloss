@@ -228,10 +228,9 @@ mod platform {
         ] {
             if let Some(fmt) = register_format(name)
                 && let Some(handle) = alloc_global_bytes(&zero_dword)
+                && unsafe { SetClipboardData(fmt, Some(handle)) }.is_err()
             {
-                if unsafe { SetClipboardData(fmt, Some(handle)) }.is_err() {
-                    free_clipboard_handle(fmt, handle);
-                }
+                free_clipboard_handle(fmt, handle);
             }
         }
     }
@@ -626,7 +625,7 @@ mod platform {
             let same_app = target_pid == 0
                 || element
                     .get_process_id()
-                    .map(|pid| pid as u32 == target_pid)
+                    .map(|pid| pid == target_pid)
                     .unwrap_or(false);
             if same_app {
                 if editability == SelectionEditability::Unknown {
@@ -663,7 +662,7 @@ mod platform {
         for depth in 0..=MAX_ANCESTOR_DEPTH {
             if target_pid != 0
                 && let Ok(pid) = element.get_process_id()
-                && pid as u32 != target_pid
+                && pid != target_pid
             {
                 break;
             }
