@@ -9,7 +9,7 @@ Guidelines:
 - Treat an `explain_selection` action as evidence of active learning around the selected language feature.
 - Treat a `got_it` action as the learner's explicit confirmation that the selected feature was newly learned and understood in this session.
 - Record `got_it` as provisional learning evidence whose confidence grows when later conversation demonstrates retention or reuse.
-- Choose `insufficient_evidence` when the available evidence supports a provisional assessment.
+- Choose `insufficient_evidence` when the available evidence does not support even a provisional assessment.
 - Make conservative changes and assign confidence that reflects the amount and quality of evidence.
 - Assess relevant dimensions among reading, vocabulary, grammar, and pragmatics.
 - Write the overall rationale, dimension evidence, observation descriptors, and observation evidence in concise Simplified Chinese.

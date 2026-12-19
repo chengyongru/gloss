@@ -1,4 +1,4 @@
-use crate::prompts;
+use crate::{prompts, selection::SelectionEditability};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,23 +18,79 @@ use windows::{
 };
 
 pub const MODEL: &str = "gpt-5.6-luna";
-pub const PROMPT_VERSION: u32 = 6;
+pub const PROMPT_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionAction {
-    Triage,
-    Translate,
-    Correct,
+    #[serde(alias = "triage", alias = "translate")]
+    Understand,
+    #[serde(alias = "correct")]
+    Write,
 }
 
 impl SessionAction {
     pub fn runtime_context(self, data_dir: &Path, selected_text: &str) -> Result<String, String> {
         match self {
-            Self::Triage => prompts::triage_context(data_dir, selected_text),
-            Self::Translate => prompts::translate_context(data_dir, selected_text),
-            Self::Correct => prompts::correct_context(data_dir, selected_text),
+            Self::Understand => prompts::understand_context(data_dir, selected_text),
+            Self::Write => prompts::write_context(data_dir, selected_text),
         }
+    }
+}
+
+fn is_ide_process(app: Option<&str>) -> bool {
+    let Some(name) = app else {
+        return false;
+    };
+    matches!(
+        name,
+        "code.exe"
+            | "cursor.exe"
+            | "windsurf.exe"
+            | "idea64.exe"
+            | "pycharm64.exe"
+            | "webstorm64.exe"
+            | "goland64.exe"
+            | "rustrover64.exe"
+            | "clion64.exe"
+            | "devenv.exe"
+            | "zed.exe"
+            | "sublime_text.exe"
+    )
+}
+
+/// First-principles intent inference combining text language signals and Windows UIA context:
+/// - Any Chinese or mixed Chinese-English draft -> Write (produce natural English).
+/// - Short English word/phrase (1-3 words) -> Understand (compact lookup card).
+/// - English sentence/paragraph in an editable input (non-IDE) -> Write (polish/correct).
+/// - English sentence/paragraph in read-only / unknown / IDE -> Understand (clean Chinese).
+pub fn infer_default_action(
+    text: &str,
+    editability: SelectionEditability,
+    source_app: Option<&str>,
+) -> SessionAction {
+    let mut cjk = 0usize;
+    let mut latin = 0usize;
+    for ch in text.chars() {
+        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) || ('\u{3400}'..='\u{4DBF}').contains(&ch) {
+            cjk += 1;
+        } else if ch.is_ascii_alphabetic() {
+            latin += 1;
+        }
+    }
+    if cjk >= 2 || (cjk > 0 && cjk * 3 >= latin) {
+        return SessionAction::Write;
+    }
+
+    let words = text.split_whitespace().count();
+    if words <= 3 {
+        return SessionAction::Understand;
+    }
+
+    if editability == SelectionEditability::Editable && !is_ide_process(source_app) {
+        SessionAction::Write
+    } else {
+        SessionAction::Understand
     }
 }
 
@@ -76,6 +132,7 @@ pub enum MessageRole {
 pub enum MessageIntent {
     ExplainSelection,
     GotIt,
+    Breakdown,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -152,6 +209,23 @@ enum PersistedRecord {
     },
 }
 
+#[derive(Serialize)]
+#[serde(tag = "_type", rename_all = "snake_case")]
+enum PersistedRecordRef<'a> {
+    Metadata {
+        #[serde(flatten)]
+        metadata: &'a SessionMetadata,
+    },
+    Message {
+        #[serde(flatten)]
+        message: &'a StoredMessage,
+    },
+    Attempt {
+        #[serde(flatten)]
+        attempt: &'a AttemptRecord,
+    },
+}
+
 impl ConversationSession {
     pub fn new(action: SessionAction, selected_text: String) -> (Self, String) {
         let now = Utc::now();
@@ -205,14 +279,15 @@ impl ConversationSession {
         self.add_user_turn(content, Some(MessageIntent::GotIt))
     }
 
+    pub fn add_breakdown(&mut self) -> Result<String, String> {
+        self.add_user_turn("Breakdown".to_owned(), Some(MessageIntent::Breakdown))
+    }
+
     fn add_user_turn(
         &mut self,
         content: String,
         intent: Option<MessageIntent>,
     ) -> Result<String, String> {
-        if self.metadata.action != SessionAction::Triage {
-            return Err("Follow-up questions are only available after Triage.".to_owned());
-        }
         if content.trim().is_empty() {
             return Err("Write a question before sending.".to_owned());
         }
@@ -237,6 +312,24 @@ impl ConversationSession {
             .any(|message| message.turn_id == turn_id && message.role == MessageRole::User)
     }
 
+    pub fn latest_retryable_turn_id(&self) -> Option<String> {
+        let last_user_turn = self
+            .messages
+            .iter()
+            .rev()
+            .find(|message| {
+                message.role == MessageRole::User && message.intent != Some(MessageIntent::GotIt)
+            })?
+            .turn_id
+            .clone();
+        Some(last_user_turn)
+    }
+
+    pub fn remove_assistant_for_turn(&mut self, turn_id: &str) {
+        self.messages
+            .retain(|msg| !(msg.role == MessageRole::Assistant && msg.turn_id == turn_id));
+    }
+
     pub fn request_body(
         &self,
         data_dir: &Path,
@@ -256,6 +349,9 @@ impl ConversationSession {
                             }
                             Some(MessageIntent::GotIt) => {
                                 prompts::got_it_context(data_dir, &message.content)?
+                            }
+                            Some(MessageIntent::Breakdown) => {
+                                prompts::breakdown_context(data_dir)?
                             }
                             None if index == 0 => {
                                 self.metadata.action.runtime_context(data_dir, &self.metadata.selected_text)?
@@ -297,19 +393,16 @@ impl ConversationSession {
             .messages
             .iter()
             .any(|message| message.role == MessageRole::Assistant)
-            && self.metadata.model.to_ascii_lowercase().contains("gpt-5.6")
+            && MODEL.to_ascii_lowercase().contains("gpt-5.6")
         {
             json!({"effort": "none", "context": "all_turns"})
         } else {
             json!({"effort": "none"})
         };
-        let cache_key = format!(
-            "gloss:{}:{}",
-            self.metadata.prompt_version,
-            &self.metadata.session_id[..8]
-        );
+        let session_prefix: String = self.metadata.session_id.chars().take(8).collect();
+        let cache_key = format!("gloss:{}:{session_prefix}", self.metadata.prompt_version);
         Ok(json!({
-            "model": self.metadata.model,
+            "model": MODEL,
             "store": false,
             "stream": true,
             "instructions": prompts::system(data_dir, learner_profile)?,
@@ -410,28 +503,18 @@ pub fn save_session(data_dir: &Path, session: &ConversationSession) -> Result<()
     fs::create_dir_all(&sessions_dir)
         .map_err(|error| format!("Could not create the history folder: {error}"))?;
     let path = session_path(&sessions_dir, &session.metadata.session_id)?;
-    let mut payload = Vec::new();
-    write_record(
+    let mut payload = Vec::with_capacity(4096);
+    write_record_ref(
         &mut payload,
-        &PersistedRecord::Metadata {
-            metadata: session.metadata.clone(),
+        &PersistedRecordRef::Metadata {
+            metadata: &session.metadata,
         },
     )?;
     for message in &session.messages {
-        write_record(
-            &mut payload,
-            &PersistedRecord::Message {
-                message: message.clone(),
-            },
-        )?;
+        write_record_ref(&mut payload, &PersistedRecordRef::Message { message })?;
     }
     for attempt in &session.attempts {
-        write_record(
-            &mut payload,
-            &PersistedRecord::Attempt {
-                attempt: attempt.clone(),
-            },
-        )?;
+        write_record_ref(&mut payload, &PersistedRecordRef::Attempt { attempt })?;
     }
     atomic_write(&path, &payload)
 }
@@ -519,7 +602,10 @@ fn session_path(sessions_dir: &Path, session_id: &str) -> Result<PathBuf, String
     Ok(sessions_dir.join(format!("{parsed}.jsonl")))
 }
 
-fn write_record(target: &mut Vec<u8>, record: &PersistedRecord) -> Result<(), String> {
+fn write_record_ref(
+    target: &mut Vec<u8>,
+    record: &PersistedRecordRef<'_>,
+) -> Result<(), String> {
     serde_json::to_writer(&mut *target, record)
         .map_err(|error| format!("Could not encode the history item: {error}"))?;
     target.push(b'\n');
@@ -563,15 +649,29 @@ fn atomic_write_with_commit(
 fn commit_atomic_replace(from: &Path, to: &Path) -> Result<(), String> {
     let from = wide_path(from);
     let to = wide_path(to);
-    // SAFETY: both UTF-16 paths are NUL-terminated and point to files in the same folder.
-    unsafe {
-        MoveFileExW(
-            PCWSTR(from.as_ptr()),
-            PCWSTR(to.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
+    let mut last_error = None;
+    for attempt in 0..5 {
+        // SAFETY: both UTF-16 paths are NUL-terminated and point to files in the same folder.
+        match unsafe {
+            MoveFileExW(
+                PCWSTR(from.as_ptr()),
+                PCWSTR(to.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(12 * (attempt + 1)));
+                }
+            }
+        }
     }
-    .map_err(|error| format!("Could not commit the history item: {error}"))
+    Err(format!(
+        "Could not commit the history item: {}",
+        last_error.unwrap()
+    ))
 }
 
 #[cfg(not(windows))]
@@ -653,7 +753,7 @@ mod tests {
     #[test]
     fn request_contains_only_conversation_messages_as_input() {
         let (session, _) = ConversationSession::new(
-            SessionAction::Triage,
+            SessionAction::Understand,
             "I've been awarded the title.".to_owned(),
         );
         let data_dir = std::env::temp_dir().join(format!("gloss-test-{}", Uuid::new_v4()));
@@ -674,25 +774,10 @@ mod tests {
     }
 
     #[test]
-    fn translate_request_uses_adaptive_chinese_english_context() {
-        let (session, _) =
-            ConversationSession::new(SessionAction::Translate, "这个功能很好用。".to_owned());
-        let data_dir = std::env::temp_dir().join(format!("gloss-test-{}", Uuid::new_v4()));
-        fs::create_dir_all(&data_dir).unwrap();
-        let body = session.request_body(&data_dir, None).unwrap();
-        fs::remove_dir_all(&data_dir).unwrap();
-
-        let initial = body["input"][0]["content"][0]["text"].as_str().unwrap();
-        assert!(initial.contains("predominantly Chinese"));
-        assert!(initial.contains("predominantly English"));
-        assert!(initial.contains("这个功能很好用。"));
-    }
-
-    #[test]
-    fn correct_request_preserves_meaning_and_explains_naturalness() {
+    fn write_request_handles_chinese_mixed_and_english_drafts() {
         let (session, _) = ConversationSession::new(
-            SessionAction::Correct,
-            "I very like this feature.".to_owned(),
+            SessionAction::Write,
+            "这个方案 make sense 但是 timeline 有点 tight".to_owned(),
         );
         let data_dir = std::env::temp_dir().join(format!("gloss-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&data_dir).unwrap();
@@ -700,9 +785,81 @@ mod tests {
         fs::remove_dir_all(&data_dir).unwrap();
 
         let initial = body["input"][0]["content"][0]["text"].as_str().unwrap();
-        assert!(initial.contains("Corrected version"));
-        assert!(initial.contains("understandable but unnatural"));
-        assert!(initial.contains("I very like this feature."));
+        assert!(initial.contains("Natural English"));
+        assert!(initial.contains("timeline"));
+    }
+
+    #[test]
+    fn intent_inference_routes_read_and_write_intelligently() {
+        // Pure Chinese & mixed Chinglish -> Write
+        assert_eq!(
+            infer_default_action("我们下周二再同步一下", SelectionEditability::ReadOnly, None),
+            SessionAction::Write
+        );
+        assert_eq!(
+            infer_default_action(
+                "我觉得这个方案 make sense 但是 timeline 有点 tight",
+                SelectionEditability::Unknown,
+                None
+            ),
+            SessionAction::Write
+        );
+        // Single word or short phrase -> Understand
+        assert_eq!(
+            infer_default_action("ballpark figure", SelectionEditability::Editable, Some("slack.exe")),
+            SessionAction::Understand
+        );
+        // English sentence in editable non-IDE -> Write
+        assert_eq!(
+            infer_default_action(
+                "I want to confirm if we can push back the deadline",
+                SelectionEditability::Editable,
+                Some("slack.exe")
+            ),
+            SessionAction::Write
+        );
+        // English sentence in IDE -> Understand
+        assert_eq!(
+            infer_default_action(
+                "Returns an error if the socket is already closed",
+                SelectionEditability::Editable,
+                Some("code.exe")
+            ),
+            SessionAction::Understand
+        );
+        // English sentence in read-only browser -> Understand
+        assert_eq!(
+            infer_default_action(
+                "That's an interesting approach, though I wonder if we considered edge cases.",
+                SelectionEditability::ReadOnly,
+                Some("chrome.exe")
+            ),
+            SessionAction::Understand
+        );
+    }
+
+    #[test]
+    fn legacy_action_names_deserialize_cleanly() {
+        assert_eq!(
+            serde_json::from_str::<SessionAction>(r#""triage""#).unwrap(),
+            SessionAction::Understand
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionAction>(r#""translate""#).unwrap(),
+            SessionAction::Understand
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionAction>(r#""correct""#).unwrap(),
+            SessionAction::Write
+        );
+    }
+
+    #[test]
+    fn follow_up_and_breakdown_are_supported() {
+        let (mut session, _) =
+            ConversationSession::new(SessionAction::Understand, "Hello world".to_owned());
+        assert!(session.add_breakdown().is_ok());
+        assert!(session.add_follow_up("给个例句".to_owned()).is_ok());
     }
 
     #[test]
@@ -717,7 +874,7 @@ mod tests {
     #[test]
     fn completed_output_items_are_replayed_without_response_ids() {
         let (mut session, turn_id) =
-            ConversationSession::new(SessionAction::Triage, "Selected text".to_owned());
+            ConversationSession::new(SessionAction::Understand, "Selected text".to_owned());
         let attempt_id = session
             .begin_attempt(&turn_id, json!({"request": true}))
             .unwrap();
@@ -753,7 +910,7 @@ mod tests {
     #[test]
     fn explain_selection_is_a_user_turn_with_runtime_context() {
         let (mut session, _) =
-            ConversationSession::new(SessionAction::Triage, "Selected text".to_owned());
+            ConversationSession::new(SessionAction::Understand, "Selected text".to_owned());
         session
             .add_explain_selection("been awarded".to_owned())
             .unwrap();
@@ -775,7 +932,7 @@ mod tests {
     #[test]
     fn got_it_is_a_user_learning_signal_with_runtime_context() {
         let (mut session, _) =
-            ConversationSession::new(SessionAction::Triage, "Selected text".to_owned());
+            ConversationSession::new(SessionAction::Understand, "Selected text".to_owned());
         session.add_got_it("been awarded".to_owned()).unwrap();
         let data_dir = std::env::temp_dir().join(format!("gloss-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&data_dir).unwrap();

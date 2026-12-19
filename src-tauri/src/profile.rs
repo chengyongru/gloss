@@ -6,7 +6,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::fs;
+use std::{fs, path::Path};
 use tauri::{AppHandle, Manager, State};
 
 const PROFILE_VERSION: u32 = 2;
@@ -142,11 +142,23 @@ pub async fn update_now(app: AppHandle, session: SessionView) -> Result<(), Stri
 
     let state = app.state::<AppState>();
     let _guard = state.profile_lock.lock().await;
-    let mut profile = load_or_default(&state)?;
+    let data_dir = state.data_dir()?;
+    let load_dir = data_dir.clone();
+    let mut profile =
+        tauri::async_runtime::spawn_blocking(move || load_or_default_in(&load_dir))
+            .await
+            .map_err(|error| format!("Could not read the learner profile: {error}"))??;
     if profile.processed_turn_ids.contains(&latest_turn_id) {
         return Ok(());
     }
-    let request = profile_request(&state, &profile, &session)?;
+    let req_dir = data_dir.clone();
+    let req_profile = profile.clone();
+    let req_session = session.clone();
+    let request = tauri::async_runtime::spawn_blocking(move || {
+        profile_request(&req_dir, &req_profile, &req_session)
+    })
+    .await
+    .map_err(|error| format!("Could not prepare learner profile update: {error}"))??;
     let response = responses::stream_response(
         &app,
         &state,
@@ -160,11 +172,13 @@ pub async fn update_now(app: AppHandle, session: SessionView) -> Result<(), Stri
     let patch = serde_json::from_str::<ProfilePatch>(&response.text)
         .map_err(|error| format!("Could not read the learner profile update: {error}"))?;
     apply_patch(&mut profile, patch, &session.session_id, &latest_turn_id);
-    save(&state, &profile)
+    tauri::async_runtime::spawn_blocking(move || save_in(&data_dir, &profile))
+        .await
+        .map_err(|error| format!("Could not save learner profile: {error}"))?
 }
 
-pub fn read_for_prompt(state: &AppState) -> Result<Option<String>, String> {
-    let profile = match load(state) {
+pub fn read_for_prompt_in(data_dir: &Path) -> Result<Option<String>, String> {
+    let profile = match load_in(data_dir) {
         Ok(profile) => profile,
         Err(message) if message == "missing" => return Ok(None),
         Err(message) => return Err(message),
@@ -175,9 +189,14 @@ pub fn read_for_prompt(state: &AppState) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-pub fn get_learner_profile(state: State<'_, AppState>) -> Result<Value, String> {
-    let profile = load_or_default(&state)?;
-    Ok(public_profile(&profile))
+pub async fn get_learner_profile(state: State<'_, AppState>) -> Result<Value, String> {
+    let data_dir = state.data_dir()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let profile = load_or_default_in(&data_dir)?;
+        Ok(public_profile(&profile))
+    })
+    .await
+    .map_err(|error| format!("Could not read the learner profile: {error}"))?
 }
 
 fn public_profile(profile: &LearnerProfile) -> Value {
@@ -191,8 +210,8 @@ fn public_profile(profile: &LearnerProfile) -> Value {
     })
 }
 
-fn load(state: &AppState) -> Result<LearnerProfile, String> {
-    let path = state.data_dir()?.join("learner-profile.json");
+fn load_in(data_dir: &Path) -> Result<LearnerProfile, String> {
+    let path = data_dir.join("learner-profile.json");
     match fs::read_to_string(path) {
         Ok(value) => serde_json::from_str(&value)
             .map_err(|error| format!("The learner profile is damaged: {error}")),
@@ -201,37 +220,35 @@ fn load(state: &AppState) -> Result<LearnerProfile, String> {
     }
 }
 
-fn load_or_default(state: &AppState) -> Result<LearnerProfile, String> {
-    match load(state) {
+fn load_or_default_in(data_dir: &Path) -> Result<LearnerProfile, String> {
+    match load_in(data_dir) {
         Ok(profile) => Ok(profile),
         Err(message) if message == "missing" => Ok(LearnerProfile::default()),
         Err(message) => Err(message),
     }
 }
 
-fn save(state: &AppState, profile: &LearnerProfile) -> Result<(), String> {
+fn save_in(data_dir: &Path, profile: &LearnerProfile) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(profile)
         .map_err(|error| format!("Could not encode the learner profile: {error}"))?;
-    sessions::atomic_write(&state.data_dir()?.join("learner-profile.json"), &bytes)
+    sessions::atomic_write(&data_dir.join("learner-profile.json"), &bytes)
 }
 
 fn profile_request(
-    state: &AppState,
+    data_dir: &Path,
     profile: &LearnerProfile,
     session: &SessionView,
 ) -> Result<Value, String> {
-    let data_dir = state.data_dir()?;
-    let initial_turn_id = session
-        .messages
-        .first()
-        .map(|message| message.turn_id.as_str());
-    let follow_up_conversation = session
+    // Keep the initial assistant explanation for grounding; only skip index 0 (the raw selected text
+    // already provided in readingContext.selectedText).
+    let evidence_conversation = session
         .messages
         .iter()
-        .filter(|message| Some(message.turn_id.as_str()) != initial_turn_id)
-        .map(|message| {
+        .enumerate()
+        .filter(|(index, _)| *index > 0)
+        .map(|(_, message)| {
             let content = match message.intent {
-                Some(MessageIntent::GotIt) => prompts::got_it_context(&data_dir, &message.content)?,
+                Some(MessageIntent::GotIt) => prompts::got_it_context(data_dir, &message.content)?,
                 _ => message.content.clone(),
             };
             Ok(json!({
@@ -250,13 +267,13 @@ fn profile_request(
         "readingContext": {
             "selectedText": session.selected_text,
         },
-        "evidenceConversation": follow_up_conversation,
+        "evidenceConversation": evidence_conversation,
     });
     Ok(json!({
         "model": MODEL,
         "store": false,
         "stream": true,
-        "instructions": prompts::learner_profile(&data_dir)?,
+        "instructions": prompts::learner_profile(data_dir)?,
         "input": [{
             "type": "message",
             "role": "user",
@@ -272,7 +289,7 @@ fn profile_request(
                 "schema": profile_patch_schema()
             }
         },
-        "prompt_cache_key": "gloss:cefr-learner-profile:v4"
+        "prompt_cache_key": "gloss:cefr-learner-profile:v5"
     }))
 }
 

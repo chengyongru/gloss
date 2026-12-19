@@ -10,5 +10,5 @@ Direction rules:
 Selected text (JSON-encoded quoted material):
 {{selected_text_json}}
 
-Preserve the meaning, tone, names, product terms, and links. The requested target language overrides the default response language. For the initial response, return only the translation as one plain Markdown paragraph, without a heading, language label, explanation, or alternatives.
+Preserve the meaning, tone, paragraph breaks, names, product terms, and links. The requested target language overrides the default response language. For the initial response, return only the translation in clean Markdown (preserving paragraph structure for multi-paragraph text), without a heading, language label, explanation, or alternatives.
 </runtime_context>

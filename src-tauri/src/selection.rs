@@ -1,10 +1,18 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::AtomicBool;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionEditability {
+    ReadOnly,
+    Editable,
+    #[default]
+    Unknown,
+}
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectionRect {
-    // Windows uses UI Automation's global physical pixels. macOS uses the AX/Quartz global
-    // logical desktop space; overlay.rs consumes that platform coordinate space directly.
     pub left: f64,
     pub top: f64,
     pub width: f64,
@@ -26,10 +34,26 @@ impl SelectionRect {
 pub struct SelectionCapture {
     pub text: String,
     pub anchor: Option<SelectionRect>,
+    pub editability: SelectionEditability,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
+    #[serde(skip)]
+    pub target_hwnd: isize,
 }
 
-pub fn capture_selected_text(clipboard_owner: isize) -> Result<SelectionCapture, String> {
-    platform::capture_selected_text(clipboard_owner)
+pub fn capture_selected_text(
+    clipboard_owner: isize,
+    cancelled: &AtomicBool,
+) -> Result<SelectionCapture, String> {
+    platform::capture_selected_text(clipboard_owner, cancelled)
+}
+
+pub fn write_clipboard_text(text: &str, owner: isize) -> Result<(), String> {
+    platform::write_clipboard_text(text, owner)
+}
+
+pub fn paste_text_to_window(target_hwnd: isize, text: &str, owner: isize) -> Result<(), String> {
+    platform::paste_text_to_window(target_hwnd, text, owner)
 }
 
 fn needs_copy_fallback(text: &str) -> bool {
@@ -39,49 +63,89 @@ fn needs_copy_fallback(text: &str) -> bool {
 
 #[cfg(windows)]
 mod platform {
-    use super::{SelectionCapture, SelectionRect, needs_copy_fallback};
-    use std::{ffi::c_void, mem::size_of, ptr, slice, thread, time::Duration};
+    use super::{SelectionCapture, SelectionEditability, SelectionRect, needs_copy_fallback};
+    use crate::diagnostics;
+    use std::{
+        ffi::c_void,
+        mem::size_of,
+        ptr, slice,
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+        time::{Duration, Instant},
+    };
     use uiautomation::{
         UIAutomation, UIElement,
-        patterns::{UITextPattern, UITextRange},
+        controls::ControlType,
+        patterns::{UITextPattern, UITextRange, UIValuePattern},
         types::Point as UiPoint,
     };
-    use windows::Win32::{
-        Foundation::{HANDLE, HGLOBAL, HWND, POINT},
-        System::{
-            Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, SAFEARRAY},
-            DataExchange::{
-                CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-                GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+    use windows::{
+        Win32::{
+            Foundation::{
+                CloseHandle, ERROR_ACCESS_DENIED, GlobalFree, HANDLE, HGLOBAL, HWND, POINT,
+                RPC_E_CHANGED_MODE,
             },
-            Memory::{GLOBAL_ALLOC_FLAGS, GlobalLock, GlobalSize, GlobalUnlock},
-            Ole::{
-                CF_UNICODETEXT, CLIPBOARD_FORMAT, OleDuplicateData, SafeArrayAccessData,
-                SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetLBound, SafeArrayGetUBound,
-                SafeArrayUnaccessData,
+            Graphics::Gdi::{DeleteEnhMetaFile, DeleteObject, HENHMETAFILE, HGDIOBJ},
+            System::{
+                Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, SAFEARRAY},
+                DataExchange::{
+                    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+                    GetClipboardFormatNameW, GetClipboardSequenceNumber, OpenClipboard,
+                    RegisterClipboardFormatW, SetClipboardData,
+                },
+                Memory::{
+                    GMEM_MOVEABLE, GLOBAL_ALLOC_FLAGS, GlobalAlloc, GlobalLock, GlobalSize,
+                    GlobalUnlock,
+                },
+                Ole::{
+                    CF_BITMAP, CF_DIB, CF_DIBV5, CF_ENHMETAFILE, CF_HDROP, CF_PALETTE, CF_UNICODETEXT,
+                    CLIPBOARD_FORMAT, OleDuplicateData, SafeArrayAccessData, SafeArrayDestroy,
+                    SafeArrayGetDim, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
+                },
+                Threading::{
+                    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+                    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+                },
+            },
+            UI::{
+                Accessibility::IUIAutomationTextRange,
+                Input::KeyboardAndMouse::{
+                    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+                    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
+                    VIRTUAL_KEY, VK_C, VK_CONTROL, VK_INSERT, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+                    VK_SHIFT, VK_V,
+                },
+                WindowsAndMessaging::{
+                    GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsHungAppWindow,
+                    IsWindow, SetForegroundWindow,
+                },
             },
         },
-        UI::{
-            Accessibility::IUIAutomationTextRange,
-            Input::KeyboardAndMouse::{
-                GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-                KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_INSERT, VK_LWIN, VK_MENU,
-                VK_RWIN, VK_SHIFT,
-            },
-            WindowsAndMessaging::{GetCursorPos, GetForegroundWindow},
-        },
+        core::{PCWSTR, PWSTR},
     };
 
-    const MAX_ANCESTOR_DEPTH: usize = 64;
-    const MODIFIER_RELEASE_ATTEMPTS: usize = 25;
-    const MODIFIER_RELEASE_DELAY: Duration = Duration::from_millis(20);
+    const MAX_ANCESTOR_DEPTH: usize = 6;
+    const MODIFIER_RELEASE_ATTEMPTS: usize = 150;
+    const MODIFIER_RELEASE_DELAY: Duration = Duration::from_millis(8);
+    const CLIPBOARD_POLL_TIMEOUT_PRIMARY: Duration = Duration::from_millis(260);
+    const CLIPBOARD_POLL_TIMEOUT_FALLBACK: Duration = Duration::from_millis(150);
+    const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
-    struct ComGuard;
+    struct UiaProbe {
+        capture: Option<SelectionCapture>,
+        editability: SelectionEditability,
+    }
+
+    struct ComGuard {
+        should_uninitialize: bool,
+    }
 
     impl Drop for ComGuard {
         fn drop(&mut self) {
-            // SAFETY: this balances the successful CoInitializeEx call on this thread.
-            unsafe { CoUninitialize() };
+            if self.should_uninitialize {
+                // SAFETY: this balances the successful CoInitializeEx call on this thread.
+                unsafe { CoUninitialize() };
+            }
         }
     }
 
@@ -99,6 +163,79 @@ mod platform {
         handle: HANDLE,
     }
 
+    fn free_clipboard_handle(format: u32, handle: HANDLE) {
+        if handle.is_invalid() {
+            return;
+        }
+        unsafe {
+            if format == u32::from(CF_BITMAP.0) || format == u32::from(CF_PALETTE.0) {
+                let _ = DeleteObject(HGDIOBJ(handle.0));
+            } else if format == u32::from(CF_ENHMETAFILE.0) {
+                let _ = DeleteEnhMetaFile(Some(HENHMETAFILE(handle.0)));
+            } else {
+                let _ = GlobalFree(Some(HGLOBAL(handle.0)));
+            }
+        }
+    }
+
+    fn should_preserve_format(format: u32) -> bool {
+        if format == u32::from(CF_UNICODETEXT.0)
+            || format == u32::from(CF_HDROP.0)
+            || format == u32::from(CF_DIBV5.0)
+            || format == u32::from(CF_DIB.0)
+        {
+            return true;
+        }
+        if format >= 0xC000 {
+            let mut buf = [0u16; 128];
+            let len = unsafe { GetClipboardFormatNameW(format, &mut buf) };
+            if len > 0 {
+                let name = String::from_utf16_lossy(&buf[..len as usize]);
+                return matches!(
+                    name.as_str(),
+                    "HTML Format" | "Rich Text Format" | "PNG" | "image/png"
+                );
+            }
+        }
+        false
+    }
+
+    fn register_format(name: &str) -> Option<u32> {
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let id = unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) };
+        (id != 0).then_some(id)
+    }
+
+    fn alloc_global_bytes(bytes: &[u8]) -> Option<HANDLE> {
+        let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }.ok()?;
+        let ptr = unsafe { GlobalLock(hglobal) };
+        if ptr.is_null() {
+            let _ = unsafe { GlobalFree(Some(hglobal)) };
+            return None;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            let _ = GlobalUnlock(hglobal);
+        }
+        Some(HANDLE(hglobal.0))
+    }
+
+    fn set_clipboard_history_exclusion_markers() {
+        let zero_dword = 0u32.to_ne_bytes();
+        for name in [
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "CanIncludeInClipboardHistory",
+        ] {
+            if let Some(fmt) = register_format(name)
+                && let Some(handle) = alloc_global_bytes(&zero_dword)
+            {
+                if unsafe { SetClipboardData(fmt, Some(handle)) }.is_err() {
+                    free_clipboard_handle(fmt, handle);
+                }
+            }
+        }
+    }
+
     struct ClipboardSnapshot {
         owner: isize,
         formats: Vec<ClipboardFormat>,
@@ -111,14 +248,15 @@ mod platform {
                 .ok_or_else(|| "Could not open the clipboard for preservation.".to_owned())?;
             let mut formats = Vec::new();
             let mut current = 0;
-            let mut available = 0;
             loop {
                 let format = unsafe { EnumClipboardFormats(current) };
                 if format == 0 {
                     break;
                 }
-                available += 1;
                 current = format;
+                if !should_preserve_format(format) {
+                    continue;
+                }
                 let Ok(source) = (unsafe { GetClipboardData(format) }) else {
                     continue;
                 };
@@ -135,9 +273,6 @@ mod platform {
                         handle: duplicate,
                     });
                 }
-            }
-            if available > 0 && formats.is_empty() {
-                return Err("Could not preserve the current clipboard formats.".to_owned());
             }
             Ok(Self {
                 owner,
@@ -167,6 +302,7 @@ mod platform {
                     failed += 1;
                 }
             }
+            set_clipboard_history_exclusion_markers();
             self.restored = true;
             if failed == 0 {
                 Ok(())
@@ -178,7 +314,15 @@ mod platform {
 
     impl Drop for ClipboardSnapshot {
         fn drop(&mut self) {
-            let _ = self.restore();
+            if !self.restored {
+                let _ = self.restore();
+            }
+            for item in &mut self.formats {
+                if !item.handle.is_invalid() {
+                    free_clipboard_handle(item.format, item.handle);
+                    item.handle = HANDLE::default();
+                }
+            }
         }
     }
 
@@ -187,7 +331,6 @@ mod platform {
     impl Drop for SafeArrayGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
-                // SAFETY: the array is returned to this caller by UI Automation.
                 let _ = unsafe { SafeArrayDestroy(self.0) };
             }
         }
@@ -198,38 +341,261 @@ mod platform {
     impl Drop for SafeArrayAccessGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
-                // SAFETY: this balances the successful SafeArrayAccessData call.
                 let _ = unsafe { SafeArrayUnaccessData(self.0) };
             }
         }
     }
 
+    /// Reliably write UTF-16 text to the Windows clipboard with lock retries.
+    pub(super) fn write_clipboard_text(text: &str, owner: isize) -> Result<(), String> {
+        let owner_hwnd = (owner != 0).then_some(HWND(owner as *mut c_void));
+        let _clipboard = open_clipboard(owner_hwnd)
+            .ok_or_else(|| "Windows clipboard is busy. Please try copying again.".to_owned())?;
+        unsafe { EmptyClipboard() }
+            .map_err(|error| format!("Could not clear the clipboard: {error}"))?;
+
+        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        let byte_len = wide.len() * size_of::<u16>();
+        let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) }
+            .map_err(|error| format!("Could not allocate clipboard memory: {error}"))?;
+        let ptr = unsafe { GlobalLock(hglobal) };
+        if ptr.is_null() {
+            let _ = unsafe { GlobalFree(Some(hglobal)) };
+            return Err("Could not lock clipboard memory.".to_owned());
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
+            let _ = GlobalUnlock(hglobal);
+        }
+
+        if let Err(error) =
+            unsafe { SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(hglobal.0))) }
+        {
+            let _ = unsafe { GlobalFree(Some(hglobal)) };
+            return Err(format!("Could not copy text to clipboard: {error}"));
+        }
+        Ok(())
+    }
+
+    /// Write `text` to clipboard, restore focus to `target_hwnd`, and synthesize `Ctrl+V`
+    /// so the user's selected draft is replaced cleanly in place.
+    pub(super) fn paste_text_to_window(target_hwnd: isize, text: &str, owner: isize) -> Result<(), String> {
+        write_clipboard_text(text, owner)?;
+        if target_hwnd == 0 {
+            return Ok(());
+        }
+        let target = HWND(target_hwnd as *mut c_void);
+        if !unsafe { IsWindow(Some(target)) }.as_bool() || unsafe { IsHungAppWindow(target) }.as_bool()
+        {
+            return Ok(());
+        }
+
+        unsafe {
+            let fg = GetForegroundWindow();
+            let fg_thread = if !fg.0.is_null() && !IsHungAppWindow(fg).as_bool() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let target_thread = GetWindowThreadProcessId(target, None);
+            let our_thread = GetCurrentThreadId();
+            let attach_fg = fg_thread != 0
+                && fg_thread != our_thread
+                && AttachThreadInput(fg_thread, our_thread, true).as_bool();
+            let attach_target = target_thread != 0
+                && target_thread != our_thread
+                && target_thread != fg_thread
+                && AttachThreadInput(target_thread, our_thread, true).as_bool();
+            let _ = SetForegroundWindow(target);
+            if attach_target {
+                let _ = AttachThreadInput(target_thread, our_thread, false);
+            }
+            if attach_fg {
+                let _ = AttachThreadInput(fg_thread, our_thread, false);
+            }
+        }
+
+        thread::sleep(Duration::from_millis(55));
+        if unsafe { GetForegroundWindow() } != target {
+            return Ok(());
+        }
+
+        let inputs = ctrl_v_inputs();
+        let _ = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+        Ok(())
+    }
+
     pub(super) fn capture_selected_text(
         clipboard_owner: isize,
+        cancelled: &AtomicBool,
     ) -> Result<SelectionCapture, String> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Selection capture was cancelled.".to_owned());
+        }
         let target = unsafe { GetForegroundWindow() };
         if target.0.is_null() {
             return Err("Couldn't find the app containing the selection.".to_owned());
         }
+        if clipboard_owner != 0 && target.0 as isize == clipboard_owner {
+            return Err("Select text in another app, or type directly below.".to_owned());
+        }
 
-        let uia_capture = capture_with_uia().ok().flatten();
-        if let Some(selection) = uia_capture.as_ref()
+        let target_pid = window_process_id(target);
+        let source_app = process_executable_name(target_pid);
+        let target_hwnd = target.0 as isize;
+
+        let probe = capture_with_uia(target_pid, source_app.as_deref(), target_hwnd)
+            .unwrap_or(UiaProbe {
+                capture: None,
+                editability: SelectionEditability::Unknown,
+            });
+
+        if let Some(selection) = probe.capture.as_ref()
             && !needs_copy_fallback(&selection.text)
         {
             return Ok(selection.clone());
         }
 
-        capture_with_copy_shortcut(target, clipboard_owner)?
-            .or(uia_capture)
-            .ok_or_else(|| "Couldn't read the selected text in this app.".to_owned())
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Selection capture timed out.".to_owned());
+        }
+
+        let uia_anchor = probe.capture.as_ref().and_then(|capture| capture.anchor);
+        let editability = resolve_editability(probe.editability, source_app.as_deref());
+        match capture_with_copy_shortcut(
+            target,
+            source_app.as_deref(),
+            clipboard_owner,
+            uia_anchor,
+            editability,
+            target_hwnd,
+            cancelled,
+        )? {
+            Some(capture) => Ok(capture),
+            None => probe.capture.ok_or_else(|| {
+                if is_process_elevated(target_pid) {
+                    "Elevated app blocks capture — type or paste text here.".to_owned()
+                } else {
+                    "No selection found — type or paste text here.".to_owned()
+                }
+            }),
+        }
     }
 
-    fn capture_with_uia() -> Result<Option<SelectionCapture>, String> {
-        // SAFETY: the blocking worker owns this COM initialization until this function returns.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-            .ok()
-            .map_err(|error| format!("Could not initialize Windows UI Automation: {error}"))?;
-        let _com = ComGuard;
+    fn resolve_editability(
+        detected: SelectionEditability,
+        source_app: Option<&str>,
+    ) -> SelectionEditability {
+        if let Some(app) = source_app
+            && is_readonly_reader_app(app)
+        {
+            return SelectionEditability::ReadOnly;
+        }
+        detected
+    }
+
+    fn is_readonly_reader_app(app: &str) -> bool {
+        matches!(
+            app,
+            "acrobat.exe" | "acrord32.exe" | "foxitpdfreader.exe" | "sumatrapdf.exe" | "zotero.exe"
+        )
+    }
+
+
+    fn window_process_id(hwnd: HWND) -> u32 {
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        pid
+    }
+
+    fn process_executable_name(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let mut buffer = [0u16; 512];
+        let mut len = buffer.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len)
+        }
+        .is_ok();
+        let _ = unsafe { CloseHandle(handle) };
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buffer[..len as usize]);
+        full.rsplit(['\\', '/']).next().map(|name| name.to_ascii_lowercase())
+    }
+
+    fn is_process_elevated(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(handle) => {
+                let _ = unsafe { CloseHandle(handle) };
+                false
+            }
+            Err(error) => error.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    }
+
+    fn is_terminal_app(app: Option<&str>) -> bool {
+        let Some(name) = app else {
+            return false;
+        };
+        matches!(
+            name,
+            "windowsterminal.exe"
+                | "cmd.exe"
+                | "powershell.exe"
+                | "pwsh.exe"
+                | "conhost.exe"
+                | "mintty.exe"
+                | "wezterm-gui.exe"
+                | "alacritty.exe"
+                | "hyper.exe"
+                | "tabby.exe"
+                | "kitty.exe"
+        )
+    }
+
+    fn probe_element_editability(element: &UIElement) -> SelectionEditability {
+        if let Ok(value_pattern) = element.get_pattern::<UIValuePattern>()
+            && let Ok(read_only) = value_pattern.is_readonly()
+        {
+            return if read_only {
+                SelectionEditability::ReadOnly
+            } else {
+                SelectionEditability::Editable
+            };
+        }
+        if let Ok(control_type) = element.get_control_type() {
+            match control_type {
+                ControlType::Edit => return SelectionEditability::Editable,
+                ControlType::Text | ControlType::Hyperlink => return SelectionEditability::ReadOnly,
+                _ => {}
+            }
+        }
+        SelectionEditability::Unknown
+    }
+
+    fn capture_with_uia(
+        target_pid: u32,
+        source_app: Option<&str>,
+        target_hwnd: isize,
+    ) -> Result<UiaProbe, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let should_uninitialize = if hr.is_ok() {
+            true
+        } else if hr == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            return Err(format!("Could not initialize Windows UI Automation: {hr:?}"));
+        };
+        let _com = ComGuard { should_uninitialize };
 
         let automation = UIAutomation::new_direct()
             .map_err(|error| format!("Could not start Windows UI Automation: {error}"))?;
@@ -237,29 +603,86 @@ mod platform {
             .get_raw_view_walker()
             .map_err(|error| format!("Could not inspect the accessibility tree: {error}"))?;
 
-        if let Ok(focused) = automation.get_focused_element()
-            && let Some(capture) = capture_from_ancestor_chain(focused, &walker)?
-        {
-            return Ok(Some(capture));
+        let mut editability = SelectionEditability::Unknown;
+
+        if let Ok(focused) = automation.get_focused_element() {
+            editability = resolve_editability(probe_element_editability(&focused), source_app);
+            if let Some(mut capture) = capture_from_ancestor_chain(focused, &walker, target_pid)? {
+                capture.editability = if capture.editability != SelectionEditability::Unknown {
+                    resolve_editability(capture.editability, source_app)
+                } else {
+                    editability
+                };
+                capture.source_app = source_app.map(ToOwned::to_owned);
+                capture.target_hwnd = target_hwnd;
+                return Ok(UiaProbe {
+                    editability: capture.editability,
+                    capture: Some(capture),
+                });
+            }
         }
 
-        if let Some(element) = element_at_cursor(&automation)
-            && let Some(capture) = capture_from_ancestor_chain(element, &walker)?
-        {
-            return Ok(Some(capture));
+        if let Some(element) = element_at_cursor(&automation) {
+            let same_app = target_pid == 0
+                || element
+                    .get_process_id()
+                    .map(|pid| pid as u32 == target_pid)
+                    .unwrap_or(false);
+            if same_app {
+                if editability == SelectionEditability::Unknown {
+                    editability = resolve_editability(probe_element_editability(&element), source_app);
+                }
+                if let Some(mut capture) = capture_from_ancestor_chain(element, &walker, target_pid)? {
+                    capture.editability = if capture.editability != SelectionEditability::Unknown {
+                        resolve_editability(capture.editability, source_app)
+                    } else {
+                        editability
+                    };
+                    capture.source_app = source_app.map(ToOwned::to_owned);
+                    capture.target_hwnd = target_hwnd;
+                    return Ok(UiaProbe {
+                        editability: capture.editability,
+                        capture: Some(capture),
+                    });
+                }
+            }
         }
 
-        Ok(None)
+        Ok(UiaProbe {
+            capture: None,
+            editability,
+        })
     }
 
     fn capture_from_ancestor_chain(
         mut element: UIElement,
         walker: &uiautomation::UITreeWalker,
+        target_pid: u32,
     ) -> Result<Option<SelectionCapture>, String> {
-        let mut best = None;
+        let mut best: Option<SelectionCapture> = None;
         for depth in 0..=MAX_ANCESTOR_DEPTH {
+            if target_pid != 0
+                && let Ok(pid) = element.get_process_id()
+                && pid as u32 != target_pid
+            {
+                break;
+            }
             if let Some(capture) = capture_from_element(&element)? {
-                best = Some(capture);
+                let is_clean = !needs_copy_fallback(&capture.text);
+                let should_take = match &best {
+                    None => true,
+                    Some(prev) => {
+                        let prev_clean = !needs_copy_fallback(&prev.text);
+                        (is_clean && !prev_clean)
+                            || (is_clean == prev_clean && capture.text.len() > prev.text.len())
+                    }
+                };
+                if should_take {
+                    best = Some(capture);
+                    if is_clean {
+                        break;
+                    }
+                }
             }
             if depth == MAX_ANCESTOR_DEPTH {
                 break;
@@ -282,54 +705,124 @@ mod platform {
 
     fn capture_with_copy_shortcut(
         target: HWND,
+        source_app: Option<&str>,
         clipboard_owner: isize,
+        preserved_anchor: Option<SelectionRect>,
+        editability: SelectionEditability,
+        target_hwnd: isize,
+        cancelled: &AtomicBool,
     ) -> Result<Option<SelectionCapture>, String> {
         if clipboard_owner == 0 {
             return Err("The Gloss window is unavailable for clipboard capture.".to_owned());
         }
-        let mut snapshot = ClipboardSnapshot::capture(clipboard_owner)?;
-        let sequence = unsafe { GetClipboardSequenceNumber() };
 
-        if unsafe { GetForegroundWindow() } != target {
-            snapshot.restore()?;
+        wait_for_modifiers_release(cancelled)?;
+        if cancelled.load(Ordering::Acquire) || unsafe { GetForegroundWindow() } != target {
             return Ok(None);
         }
-        send_ctrl_insert()?;
 
-        let mut text = None;
-        for _ in 0..20 {
-            thread::sleep(Duration::from_millis(20));
-            if unsafe { GetClipboardSequenceNumber() } != sequence {
-                text = clipboard_text();
-                break;
-            }
+        let mut snapshot = ClipboardSnapshot::capture(clipboard_owner)?;
+        let prefer_ctrl_insert = is_terminal_app(source_app);
+
+        let first_attempt = if prefer_ctrl_insert {
+            CopyChord::CtrlInsert
+        } else {
+            CopyChord::CtrlC
+        };
+        let mut text = try_copy_chord(
+            target,
+            first_attempt,
+            CLIPBOARD_POLL_TIMEOUT_PRIMARY,
+            cancelled,
+        )?;
+
+        if text.is_none()
+            && !prefer_ctrl_insert
+            && !cancelled.load(Ordering::Acquire)
+            && unsafe { GetForegroundWindow() } == target
+        {
+            text = try_copy_chord(
+                target,
+                CopyChord::CtrlInsert,
+                CLIPBOARD_POLL_TIMEOUT_FALLBACK,
+                cancelled,
+            )?;
         }
-        snapshot.restore()?;
+
+        if let Err(restore_err) = snapshot.restore() {
+            diagnostics::record(format!("clipboard restore warning: {restore_err}"));
+        }
 
         Ok(text
             .filter(|value| !value.trim().is_empty())
-            .map(|text| SelectionCapture { text, anchor: None }))
+            .map(|text| SelectionCapture {
+                text,
+                anchor: preserved_anchor,
+                editability,
+                source_app: source_app.map(ToOwned::to_owned),
+                target_hwnd,
+            }))
     }
 
-    fn send_ctrl_insert() -> Result<(), String> {
+    #[derive(Clone, Copy)]
+    enum CopyChord {
+        CtrlC,
+        CtrlInsert,
+    }
+
+    fn try_copy_chord(
+        target: HWND,
+        chord: CopyChord,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<String>, String> {
+        if cancelled.load(Ordering::Acquire) || unsafe { GetForegroundWindow() } != target {
+            return Ok(None);
+        }
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        let inputs = match chord {
+            CopyChord::CtrlC => ctrl_c_inputs(),
+            CopyChord::CtrlInsert => ctrl_insert_inputs(),
+        };
+        let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+        if sent != inputs.len() as u32 {
+            return Err("Windows blocked the fallback copy shortcut.".to_owned());
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut sequence_changed = false;
+        while Instant::now() < deadline {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            thread::sleep(CLIPBOARD_POLL_INTERVAL);
+            if unsafe { GetClipboardSequenceNumber() } != sequence {
+                sequence_changed = true;
+            }
+            if sequence_changed
+                && let Some(value) = clipboard_text()
+                && !value.is_empty()
+            {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    }
+
+    fn wait_for_modifiers_release(cancelled: &AtomicBool) -> Result<(), String> {
         for _ in 0..MODIFIER_RELEASE_ATTEMPTS {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("Selection capture timed out.".to_owned());
+            }
             if modifiers_released() {
-                break;
+                return Ok(());
             }
             thread::sleep(MODIFIER_RELEASE_DELAY);
         }
         if !modifiers_released() {
             return Err("Release the shortcut keys, then try again.".to_owned());
         }
-
-        let inputs = ctrl_insert_inputs();
-
-        let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-        if sent == inputs.len() as u32 {
-            Ok(())
-        } else {
-            Err("Windows blocked the fallback copy shortcut.".to_owned())
-        }
+        Ok(())
     }
 
     fn modifiers_released() -> bool {
@@ -338,27 +831,49 @@ mod platform {
             .all(|modifier| unsafe { GetAsyncKeyState(i32::from(modifier.0)) } >= 0)
     }
 
-    fn ctrl_insert_inputs() -> [INPUT; 4] {
+    fn ctrl_c_inputs() -> [INPUT; 4] {
         [
-            key_input(VK_CONTROL, false),
-            key_input(VK_INSERT, false),
-            key_input(VK_INSERT, true),
-            key_input(VK_CONTROL, true),
+            key_input(VK_LCONTROL, false, false),
+            key_input(VK_C, false, false),
+            key_input(VK_C, true, false),
+            key_input(VK_LCONTROL, true, false),
         ]
     }
 
-    fn key_input(key: VIRTUAL_KEY, released: bool) -> INPUT {
+    fn ctrl_v_inputs() -> [INPUT; 4] {
+        [
+            key_input(VK_LCONTROL, false, false),
+            key_input(VK_V, false, false),
+            key_input(VK_V, true, false),
+            key_input(VK_LCONTROL, true, false),
+        ]
+    }
+
+    fn ctrl_insert_inputs() -> [INPUT; 4] {
+        [
+            key_input(VK_LCONTROL, false, false),
+            key_input(VK_INSERT, false, true),
+            key_input(VK_INSERT, true, true),
+            key_input(VK_LCONTROL, true, false),
+        ]
+    }
+
+    fn key_input(key: VIRTUAL_KEY, released: bool, extended: bool) -> INPUT {
+        let scan = unsafe { MapVirtualKeyW(u32::from(key.0), MAPVK_VK_TO_VSC) } as u16;
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if released {
+            flags |= KEYEVENTF_KEYUP;
+        }
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: key,
-                    wScan: 0,
-                    dwFlags: if released {
-                        KEYEVENTF_KEYUP
-                    } else {
-                        KEYBD_EVENT_FLAGS(0)
-                    },
+                    wScan: scan,
+                    dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -378,8 +893,7 @@ mod platform {
         if data.is_null() {
             return None;
         }
-        let units =
-            unsafe { slice::from_raw_parts(data.cast::<u16>(), byte_len / size_of::<u16>()) };
+        let units = unsafe { slice::from_raw_parts(data.cast::<u16>(), byte_len / size_of::<u16>()) };
         let end = units
             .iter()
             .position(|unit| *unit == 0)
@@ -390,13 +904,33 @@ mod platform {
     }
 
     fn open_clipboard(owner: Option<HWND>) -> Option<ClipboardOpenGuard> {
-        for _ in 0..8 {
+        for _ in 0..25 {
             if unsafe { OpenClipboard(owner) }.is_ok() {
                 return Some(ClipboardOpenGuard);
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(12));
         }
         None
+    }
+
+    fn union_rects(rects: &[SelectionRect]) -> Option<SelectionRect> {
+        let first = *rects.first()?;
+        let mut min_left = first.left;
+        let mut min_top = first.top;
+        let mut max_right = first.left + first.width;
+        let mut max_bottom = first.top + first.height;
+        for rect in rects.iter().skip(1) {
+            min_left = min_left.min(rect.left);
+            min_top = min_top.min(rect.top);
+            max_right = max_right.max(rect.left + rect.width);
+            max_bottom = max_bottom.max(rect.top + rect.height);
+        }
+        Some(SelectionRect {
+            left: min_left,
+            top: min_top,
+            width: (max_right - min_left).max(1.0),
+            height: (max_bottom - min_top).max(1.0),
+        })
     }
 
     fn capture_from_element(element: &UIElement) -> Result<Option<SelectionCapture>, String> {
@@ -421,7 +955,10 @@ mod platform {
                 text,
                 anchor: selection_rectangles(&range)
                     .ok()
-                    .and_then(|rects| rects.last().copied()),
+                    .and_then(|rects| union_rects(&rects)),
+                editability: probe_element_editability(element),
+                source_app: None,
+                target_hwnd: 0,
             }));
         }
         Ok(None)
@@ -429,7 +966,6 @@ mod platform {
 
     fn selection_rectangles(range: &UITextRange) -> Result<Vec<SelectionRect>, String> {
         let raw: &IUIAutomationTextRange = range.as_ref();
-        // SAFETY: UI Automation returns an owned SAFEARRAY of f64 values.
         let array = unsafe { raw.GetBoundingRectangles() }
             .map_err(|error| format!("Could not read the selection bounds: {error}"))?;
         if array.is_null() {
@@ -437,7 +973,6 @@ mod platform {
         }
         let _array = SafeArrayGuard(array);
 
-        // SAFETY: all operations below target the live one-dimensional SAFEARRAY.
         if unsafe { SafeArrayGetDim(array) } != 1 {
             return Ok(Vec::new());
         }
@@ -458,18 +993,15 @@ mod platform {
             return Ok(Vec::new());
         }
 
-        // SAFETY: UI Automation documents this SAFEARRAY as packed doubles in groups of four.
         let values = unsafe { slice::from_raw_parts(data.cast::<f64>(), len) };
         Ok(values
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter_map(|&[left, top, width, height]| {
+            .chunks_exact(4)
+            .filter_map(|chunk| {
                 let rect = SelectionRect {
-                    left,
-                    top,
-                    width,
-                    height,
+                    left: chunk[0],
+                    top: chunk[1],
+                    width: chunk[2],
+                    height: chunk[3],
                 };
                 (rect.left.is_finite()
                     && rect.top.is_finite()
@@ -499,28 +1031,76 @@ mod platform {
         }
 
         #[test]
-        fn key_input_marks_only_release_events() {
-            let pressed = key_input(VK_INSERT, false);
-            let released = key_input(VK_INSERT, true);
-            assert_eq!(
-                unsafe { pressed.Anonymous.ki.dwFlags },
-                KEYBD_EVENT_FLAGS(0)
-            );
-            assert_eq!(unsafe { released.Anonymous.ki.dwFlags }, KEYEVENTF_KEYUP);
+        fn union_rects_spans_multiline_selection() {
+            let union = union_rects(&[
+                SelectionRect {
+                    left: 50.0,
+                    top: 100.0,
+                    width: 100.0,
+                    height: 20.0,
+                },
+                SelectionRect {
+                    left: 20.0,
+                    top: 125.0,
+                    width: 80.0,
+                    height: 20.0,
+                },
+            ])
+            .unwrap();
+            assert_eq!(union.left, 20.0);
+            assert_eq!(union.top, 100.0);
+            assert_eq!(union.width, 130.0);
+            assert_eq!(union.height, 45.0);
         }
 
         #[test]
-        fn fallback_copy_does_not_synthesize_unrelated_modifier_releases() {
-            let inputs = ctrl_insert_inputs();
-            let keys = inputs.map(|input| unsafe { input.Anonymous.ki.wVk });
-            assert_eq!(keys, [VK_CONTROL, VK_INSERT, VK_INSERT, VK_CONTROL]);
-            assert_eq!(unsafe { inputs[2].Anonymous.ki.dwFlags }, KEYEVENTF_KEYUP);
-            assert_eq!(unsafe { inputs[3].Anonymous.ki.dwFlags }, KEYEVENTF_KEYUP);
+        fn key_input_marks_extended_and_release_flags() {
+            let pressed = key_input(VK_INSERT, false, true);
+            let released = key_input(VK_INSERT, true, true);
+            assert_eq!(
+                unsafe { pressed.Anonymous.ki.dwFlags },
+                KEYEVENTF_EXTENDEDKEY
+            );
+            assert_eq!(
+                unsafe { released.Anonymous.ki.dwFlags },
+                KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+            );
+        }
+
+        #[test]
+        fn fallback_copy_chords_are_balanced() {
+            let c_inputs = ctrl_c_inputs();
+            let c_keys = c_inputs.map(|input| unsafe { input.Anonymous.ki.wVk });
+            assert_eq!(c_keys, [VK_LCONTROL, VK_C, VK_C, VK_LCONTROL]);
+            assert_eq!(unsafe { c_inputs[2].Anonymous.ki.dwFlags }, KEYEVENTF_KEYUP);
+            assert_eq!(unsafe { c_inputs[3].Anonymous.ki.dwFlags }, KEYEVENTF_KEYUP);
+
+            let v_inputs = ctrl_v_inputs();
+            let v_keys = v_inputs.map(|input| unsafe { input.Anonymous.ki.wVk });
+            assert_eq!(v_keys, [VK_LCONTROL, VK_V, VK_V, VK_LCONTROL]);
+
+            let ins_inputs = ctrl_insert_inputs();
+            let ins_keys = ins_inputs.map(|input| unsafe { input.Anonymous.ki.wVk });
+            assert_eq!(ins_keys, [VK_LCONTROL, VK_INSERT, VK_INSERT, VK_LCONTROL]);
+            assert_eq!(
+                unsafe { ins_inputs[2].Anonymous.ki.dwFlags },
+                KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+            );
         }
 
         #[test]
         fn clipboard_fallback_requires_an_owner_window() {
-            let error = capture_with_copy_shortcut(HWND(ptr::null_mut()), 0).unwrap_err();
+            let cancelled = AtomicBool::new(false);
+            let error = capture_with_copy_shortcut(
+                HWND(ptr::null_mut()),
+                None,
+                0,
+                None,
+                SelectionEditability::Unknown,
+                0,
+                &cancelled,
+            )
+            .unwrap_err();
             assert!(error.contains("Gloss window"));
         }
 
@@ -533,7 +1113,8 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{SelectionCapture, SelectionRect, needs_copy_fallback};
+    use super::{SelectionCapture, SelectionEditability, SelectionRect, needs_copy_fallback};
+    use std::sync::atomic::AtomicBool;
     use objc2::{rc::autoreleasepool, runtime::ProtocolObject};
     use objc2_app_kit::{
         NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSWorkspace,
@@ -721,6 +1302,7 @@ mod platform {
 
     pub(super) fn capture_selected_text(
         _clipboard_owner: isize,
+        _cancelled: &AtomicBool,
     ) -> Result<SelectionCapture, String> {
         autoreleasepool(|_| capture_selected_text_inner())
     }
@@ -825,6 +1407,9 @@ mod platform {
         Ok(Some(SelectionCapture {
             text,
             anchor: selection_anchor(element, deadline),
+            editability: SelectionEditability::Unknown,
+            source_app: None,
+            target_hwnd: 0,
         }))
     }
 
@@ -1137,7 +1722,7 @@ mod platform {
 
         Ok(text
             .filter(|value| !value.trim().is_empty())
-            .map(|text| SelectionCapture { text, anchor: None }))
+            .map(|text| SelectionCapture { text, anchor: None, editability: SelectionEditability::Unknown, source_app: None, target_hwnd: 0 }))
     }
 
     fn wait_for_modifier_release(deadline: Instant) -> Result<(), String> {
@@ -1180,6 +1765,30 @@ mod platform {
         }
     }
 
+
+    pub(super) fn write_clipboard_text(text: &str, _owner: isize) -> Result<(), String> {
+        autoreleasepool(|_| {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            pasteboard.clearContents();
+            let ns_text = NSString::from_str(text);
+            // SAFETY: NSPasteboardTypeString is an immutable AppKit constant.
+            let string_type = unsafe { NSPasteboardTypeString };
+            if pasteboard.setString_forType(&ns_text, string_type) {
+                Ok(())
+            } else {
+                Err("Could not write text to the macOS clipboard.".to_owned())
+            }
+        })
+    }
+
+    pub(super) fn paste_text_to_window(
+        _target_hwnd: isize,
+        text: &str,
+        owner: isize,
+    ) -> Result<(), String> {
+        write_clipboard_text(text, owner)
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1208,10 +1817,24 @@ mod platform {
 #[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use super::SelectionCapture;
+    use std::sync::atomic::AtomicBool;
 
     pub(super) fn capture_selected_text(
         _clipboard_owner: isize,
+        _cancelled: &AtomicBool,
     ) -> Result<SelectionCapture, String> {
         Err("Selection capture is only supported on Windows and macOS.".to_owned())
+    }
+
+    pub(super) fn write_clipboard_text(_text: &str, _owner: isize) -> Result<(), String> {
+        Err("Clipboard writing is only supported on Windows and macOS.".to_owned())
+    }
+
+    pub(super) fn paste_text_to_window(
+        _target_hwnd: isize,
+        _text: &str,
+        _owner: isize,
+    ) -> Result<(), String> {
+        Err("Pasting is only supported on Windows and macOS.".to_owned())
     }
 }

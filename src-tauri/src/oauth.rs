@@ -8,9 +8,9 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -70,6 +70,15 @@ struct PendingCallback {
 }
 
 pub async fn start_login(app: AppHandle, app_state: &AppState) -> Result<AuthStart, String> {
+    // Cancel any previous unfinished OAuth listener so retrying sign-in frees port 1455 cleanly.
+    if let Ok(mut guard) = app_state.active_oauth.lock()
+        && let Some(prev) = guard.take()
+    {
+        prev.abort();
+    }
+    // Brief yield so an aborted listener can drop its socket before re-binding.
+    tokio::task::yield_now().await;
+
     let client =
         network::build_client(app_state, Duration::from_secs(10), Duration::from_secs(30))?;
     let data_dir = app_state.data_dir()?;
@@ -93,12 +102,25 @@ pub async fn start_login(app: AppHandle, app_state: &AppState) -> Result<AuthSta
         .append_pair("codex_cli_simplified_flow", "true")
         .append_pair("originator", "gloss");
 
-    tauri::async_runtime::spawn(async move {
+    let task_app = app.clone();
+    let join = tauri::async_runtime::spawn(async move {
         let result = match receive_callback(listener, &state).await {
             Ok(mut callback) => {
-                let result = exchange_code(&client, &callback.code, &verifier)
-                    .await
-                    .and_then(|token| save_token(&data_dir, &token).map(|_| token));
+                let exchanged = exchange_code(&client, &callback.code, &verifier).await;
+                let result = match exchanged {
+                    Ok(token) => {
+                        let app_state = task_app.state::<AppState>();
+                        let _guard = app_state.auth_lock.lock().await;
+                        let save_dir = data_dir.clone();
+                        let save_tok = token.clone();
+                        tauri::async_runtime::spawn_blocking(move || save_token(&save_dir, &save_tok))
+                            .await
+                            .map_err(|e| format!("Could not save sign-in: {e}"))
+                            .and_then(|r| r)
+                            .map(|_| token)
+                    }
+                    Err(err) => Err(err),
+                };
                 match &result {
                     Ok(_) => write_callback_response(&mut callback.stream, 200, SUCCESS_HTML).await,
                     Err(message) => {
@@ -116,8 +138,12 @@ pub async fn start_login(app: AppHandle, app_state: &AppState) -> Result<AuthSta
             },
             Err(message) => AuthStatus::Error { message },
         };
-        let _ = app.emit("auth-status", status);
+        let _ = task_app.emit("auth-status", status);
     });
+
+    if let Ok(mut guard) = app_state.active_oauth.lock() {
+        *guard = Some(join.inner().abort_handle());
+    }
 
     Ok(AuthStart {
         authorization_url: url.into(),
@@ -144,42 +170,71 @@ pub fn logout(data_dir: &Path) -> Result<(), String> {
 pub async fn valid_token(state: &AppState, force_refresh: bool) -> Result<OAuthToken, String> {
     let _guard = state.auth_lock.lock().await;
     let data_dir = state.data_dir()?;
-    let token =
-        load_token(&data_dir)?.ok_or_else(|| "Sign in with ChatGPT to continue.".to_owned())?;
+    let load_dir = data_dir.clone();
+    let token = tauri::async_runtime::spawn_blocking(move || load_token(&load_dir))
+        .await
+        .map_err(|error| format!("Could not read the saved sign-in: {error}"))??
+        .ok_or_else(|| "Sign in with ChatGPT to continue.".to_owned())?;
     let now = unix_time_ms()?;
     if !force_refresh && token.expires_at_ms - now > MIN_TOKEN_TTL_MS {
         return Ok(token);
     }
 
     let client = network::build_client(state, Duration::from_secs(10), Duration::from_secs(30))?;
-    let refreshed = refresh_token(&client, &token).await.or_else(|message| {
-        if !force_refresh && token.expires_at_ms > now {
-            Ok(token.clone())
-        } else {
-            Err(message)
+    match refresh_token(&client, &token).await {
+        Ok(refreshed) => {
+            let save_tok = refreshed.clone();
+            tauri::async_runtime::spawn_blocking(move || save_token(&data_dir, &save_tok))
+                .await
+                .map_err(|error| format!("Could not save refreshed sign-in: {error}"))??;
+            Ok(refreshed)
         }
-    })?;
-    save_token(&data_dir, &refreshed)?;
-    Ok(refreshed)
+        Err(message) => {
+            if !force_refresh && token.expires_at_ms > now {
+                Ok(token)
+            } else {
+                Err(message)
+            }
+        }
+    }
 }
 
 async fn receive_callback(
     listener: TcpListener,
     expected_state: &str,
 ) -> Result<PendingCallback, String> {
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(120), listener.accept())
-        .await
-        .map_err(|_| "ChatGPT sign-in timed out. Start a new sign-in.".to_owned())?
-        .map_err(|_| "Gloss couldn't receive the ChatGPT sign-in callback.".to_owned())?;
-    let result = match read_http_request(&mut stream).await {
-        Ok(request) => parse_callback_request(&request, expected_state),
-        Err(message) => Err(message),
-    };
-    match result {
-        Ok(code) => Ok(PendingCallback { stream, code }),
-        Err(message) => {
-            write_callback_response(&mut stream, 400, &error_html(&message)).await;
-            Err(message)
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("ChatGPT sign-in timed out. Start a new sign-in.".to_owned());
+        }
+        let (mut stream, _) = tokio::time::timeout(remaining, listener.accept())
+            .await
+            .map_err(|_| "ChatGPT sign-in timed out. Start a new sign-in.".to_owned())?
+            .map_err(|_| "Gloss couldn't receive the ChatGPT sign-in callback.".to_owned())?;
+
+        let request = match tokio::time::timeout(Duration::from_secs(5), read_http_request(&mut stream)).await {
+            Ok(Ok(req)) if !req.trim().is_empty() => req,
+            // Ignore empty speculative browser preconnect sockets or slow probes.
+            _ => continue,
+        };
+
+        // Ignore browser /favicon.ico or unrelated probes without aborting login.
+        if let Some(first_line) = request.lines().next() {
+            let target = first_line.split_whitespace().nth(1).unwrap_or_default();
+            if target == "/favicon.ico" || (!target.starts_with("/auth/callback") && target.starts_with('/')) {
+                write_callback_response(&mut stream, 404, "Not Found").await;
+                continue;
+            }
+        }
+
+        match parse_callback_request(&request, expected_state) {
+            Ok(code) => return Ok(PendingCallback { stream, code }),
+            Err(message) => {
+                write_callback_response(&mut stream, 400, &error_html(&message)).await;
+                return Err(message);
+            }
         }
     }
 }
@@ -243,7 +298,11 @@ fn parse_callback_request(request: &str, expected_state: &str) -> Result<String,
 }
 
 async fn write_callback_response(stream: &mut TcpStream, status: u16, body: &str) {
-    let reason = if status == 200 { "OK" } else { "Bad Request" };
+    let reason = match status {
+        200 => "OK",
+        404 => "Not Found",
+        _ => "Bad Request",
+    };
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -255,6 +314,7 @@ async fn write_callback_response(stream: &mut TcpStream, status: u16, body: &str
 async fn exchange_code(client: &Client, code: &str, verifier: &str) -> Result<OAuthToken, String> {
     let response = client
         .post(TOKEN_URL)
+        .timeout(Duration::from_secs(30))
         .form(&[
             ("grant_type", "authorization_code"),
             ("client_id", CLIENT_ID),
@@ -287,6 +347,7 @@ async fn exchange_code(client: &Client, code: &str, verifier: &str) -> Result<OA
 async fn refresh_token(client: &Client, old: &OAuthToken) -> Result<OAuthToken, String> {
     let response = client
         .post(TOKEN_URL)
+        .timeout(Duration::from_secs(30))
         .json(&serde_json::json!({
             "grant_type": "refresh_token",
             "refresh_token": &old.refresh_token,
@@ -448,9 +509,9 @@ fn error_html(message: &str) -> String {
         )
 }
 
-const SUCCESS_HTML: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connected to Gloss</title><style>html{font-family:"Segoe UI Variable",Segoe UI,sans-serif;color:#18201d;background:#f5f7f4}body{min-height:100vh;margin:0;display:grid;place-items:center}.card{width:min(360px,calc(100vw - 48px));padding:36px;border-radius:28px;background:#fff;box-shadow:0 24px 70px rgba(32,43,38,.14);text-align:center}.mark{width:52px;height:52px;margin:auto;display:grid;place-items:center;border-radius:18px;background:#dff4e7;color:#126b40;font-size:26px}h1{font-size:22px;margin:20px 0 8px}p{color:#5e6863;line-height:1.55;margin:0}</style></head><body><main class="card"><div class="mark">✓</div><h1>Connected to Gloss</h1><p>You can close this tab and return to your reading.</p></main></body></html>"#;
+const SUCCESS_HTML: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connected to Gloss</title><style>html{font-family:"Segoe UI Variable",Segoe UI,sans-serif;color:#111827;background:linear-gradient(145deg,#eef5ff,#f7f9fc)}body{min-height:100vh;margin:0;display:grid;place-items:center}.card{width:min(360px,calc(100vw - 48px));padding:36px;border-radius:28px;background:rgba(255,255,255,.86);border:1px solid rgba(255,255,255,.9);box-shadow:0 24px 60px rgba(15,23,42,.12);text-align:center}.mark{width:52px;height:52px;margin:auto;display:grid;place-items:center;border-radius:18px;background:#dff7ec;color:#059669;font-size:26px}h1{font-size:22px;margin:20px 0 8px}p{color:#475569;line-height:1.55;margin:0}</style></head><body><main class="card"><div class="mark">✓</div><h1>Connected to Gloss</h1><p>You can close this tab and return to your reading.</p></main></body></html>"#;
 
-const CALLBACK_PAGE: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{title}}</title><style>html{font-family:"Segoe UI Variable",Segoe UI,sans-serif;color:#231d1d;background:#f8f5f4}body{min-height:100vh;margin:0;display:grid;place-items:center}.card{width:min(360px,calc(100vw - 48px));padding:36px;border-radius:28px;background:#fff;box-shadow:0 24px 70px rgba(56,35,35,.14);text-align:center}.mark{width:52px;height:52px;margin:auto;display:grid;place-items:center;border-radius:18px;background:#fae6e3;color:#a23d34;font-size:25px;font-weight:700}h1{font-size:22px;margin:20px 0 8px}p{color:#73615f;line-height:1.55;margin:0}</style></head><body><main class="card"><div class="mark">!</div><h1>{{title}}</h1><p>{{message}}</p></main></body></html>"#;
+const CALLBACK_PAGE: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{title}}</title><style>html{font-family:"Segoe UI Variable",Segoe UI,sans-serif;color:#1f2937;background:linear-gradient(145deg,#fff1f2,#f8fafc)}body{min-height:100vh;margin:0;display:grid;place-items:center}.card{width:min(360px,calc(100vw - 48px));padding:36px;border-radius:28px;background:rgba(255,255,255,.88);border:1px solid rgba(255,255,255,.9);box-shadow:0 24px 60px rgba(15,23,42,.12);text-align:center}.mark{width:52px;height:52px;margin:auto;display:grid;place-items:center;border-radius:18px;background:#fee2e2;color:#dc2626;font-size:25px;font-weight:700}h1{font-size:22px;margin:20px 0 8px}p{color:#64748b;line-height:1.55;margin:0}</style></head><body><main class="card"><div class="mark">!</div><h1>{{title}}</h1><p>{{message}}</p></main></body></html>"#;
 
 #[tauri::command]
 pub async fn start_oauth_login(
@@ -530,7 +591,7 @@ mod tests {
         assert_eq!(loaded.account_id, token.account_id);
         logout(&data_dir).unwrap();
         assert!(!data_dir.join(TOKEN_FILE).exists());
-        fs::remove_dir(&data_dir).unwrap();
+        fs::remove_dir_all(data_dir).unwrap();
     }
 
     fn unsigned_test_jwt(claims: &Value) -> String {
