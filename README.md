@@ -33,7 +33,7 @@ Gloss 是一个轻量、安静的桌面英文阅读与写作助手。选中文�
 
 ### macOS
 
-macOS 暂需按照[开发文档](docs/development.md#构建发布版本)在 Mac 上自行构建，将 `Gloss.app` 放在固定位置后启动，并在系统设置的“隐私与安全性 → 辅助功能”中允许 Gloss 读取选中文字。更新后若开关已打开却仍提示无权限，请从列表中移除再重新添加固定位置中的 `Gloss.app`。具体验证范围见[验证记录](docs/development.md#macos-验证记录)。
+Apple Silicon Mac 可前往 [Releases](../../releases) 下载最新的 `Gloss_*_aarch64.dmg`，将 `Gloss.app` 拖入“应用程序”后启动，并在系统设置的“隐私与安全性 → 辅助功能”中允许 Gloss 读取选中文字。更新后若开关已打开却仍提示无权限，请从列表中移除再重新添加固定位置中的 `Gloss.app`。具体验证范围见[验证记录](docs/development.md#macos-验证记录)。
 
 ## 使用
 
